@@ -922,6 +922,7 @@ describe("officePlugin", () => {
 
     await waitFor(() => Boolean(container.querySelector(".ofv-sheet-window")));
 
+    expect(container.querySelector(".ofv-office")?.classList.contains("ofv-office-sheet")).toBe(true);
     expect(container.querySelector<HTMLElement>(".ofv-sheet-summary")?.hidden).toBe(true);
     expect(container.querySelector(".ofv-sheet-summary")?.textContent).toContain("205 行 x 82 列");
     expect(container.querySelector(".ofv-sheet-window-note")?.textContent).toContain("当前 1-200 行，1-80 列");
@@ -962,6 +963,7 @@ describe("officePlugin", () => {
 
     await waitFor(() => Boolean(container.querySelector(".ofv-chart-card")));
 
+    expect(container.querySelector(".ofv-office")?.classList.contains("ofv-office-sheet")).toBe(false);
     expect(container.querySelector<HTMLElement>(".ofv-sheet-summary")?.hidden).toBe(true);
     expect(container.querySelector(".ofv-sheet-summary")?.textContent).toContain("3 行 x 2 列");
     expect(container.querySelector(".ofv-chart-card h4")?.textContent).toBe("Quarterly Revenue");
@@ -1237,6 +1239,7 @@ describe("officePlugin", () => {
 
     await waitFor(() => Boolean(container.querySelector(".ofv-sheet-summary")));
 
+    expect(container.querySelector(".ofv-office")?.classList.contains("ofv-office-sheet")).toBe(true);
     expect(container.querySelector<HTMLElement>(".ofv-sheet-summary")?.hidden).toBe(true);
 
     expect(container.querySelector(".ofv-tabs button")?.textContent).toBe("Budget");

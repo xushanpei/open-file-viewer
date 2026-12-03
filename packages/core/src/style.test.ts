@@ -261,6 +261,17 @@ describe("core responsive styles", () => {
     expect(css).not.toContain("--ofv-cell-ink");
   });
 
+  it("lets sheet panels fill the viewer height instead of stacking scrollbars", () => {
+    expect(rule(".ofv-office-sheet")).toContain("display: flex");
+    expect(rule(".ofv-office-sheet")).toContain("flex-direction: column");
+    expect(rule(".ofv-office-sheet")).toContain("height: 100%");
+    expect(rule(".ofv-office-sheet")).toContain("overflow: hidden");
+    expect(rule(".ofv-office-sheet > .ofv-sheet")).toContain("display: flex");
+    expect(rule(".ofv-office-sheet > .ofv-sheet")).toContain("min-height: 0");
+    expect(rule(".ofv-office-sheet > .ofv-sheet > .ofv-table-scroll")).toContain("min-height: 0");
+    expect(rule(".ofv-table-scroll")).toContain("max-height: min(680px, 72vh)");
+  });
+
   it("keeps specialized preview surfaces constrained and locally scrollable", () => {
     for (const selector of [
       ".ofv-svg-stage",
