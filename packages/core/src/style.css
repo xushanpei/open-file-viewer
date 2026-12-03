@@ -2590,6 +2590,34 @@
   background: var(--ofv-surface);
 }
 
+/* Spreadsheet previews must not stack two vertical scrollbars inside a bounded
+   viewer. The sheet panel fills the viewer height, while the table keeps its
+   static max-height for unbounded hosts and shrinks into the space actually
+   left, so its horizontal scrollbar stays inside the visible area. */
+.ofv-office-sheet {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ofv-office-sheet > .ofv-tabs {
+  flex: 0 0 auto;
+}
+
+.ofv-office-sheet > .ofv-sheet {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ofv-office-sheet > .ofv-sheet > .ofv-table-scroll {
+  min-height: 0;
+}
+
 .ofv-table-scroll table {
   border-collapse: collapse;
   min-width: 100%;

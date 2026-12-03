@@ -4188,6 +4188,11 @@ async function renderSheet(
     }
   }
 
+  // Chart previews are appended below the table and rely on the panel growing
+  // with its content, so the fill-height sheet layout only applies without them.
+  if (chartPreviews.length === 0) {
+    panel.classList.add("ofv-office-sheet");
+  }
   panel.append(tabs, content);
   if (chartPreviews.length > 0) {
     panel.append(renderChartPreviewSection(chartPreviews));
@@ -5055,6 +5060,7 @@ function renderParsedSheets(panel: HTMLElement, sheets: ParsedSheet[], emptyMess
     }
   }
 
+  panel.classList.add("ofv-office-sheet");
   panel.append(tabs, content);
 }
 
