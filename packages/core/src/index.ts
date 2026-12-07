@@ -37,6 +37,7 @@ export type {
   PreviewFallback,
   PreviewFile,
   PreviewFit,
+  PreviewFullscreenMode,
   PreviewInstance,
   PreviewItem,
   PreviewLocale,

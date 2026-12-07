@@ -27,6 +27,13 @@ export type PreviewToolbarBuiltInAction =
   | "search";
 export type PreviewToolbarActionId = PreviewToolbarBuiltInAction | (string & {});
 
+/**
+ * Fullscreen strategy for the built-in fullscreen toolbar button.
+ * - "native": the browser Fullscreen API (may force landscape on mobile).
+ * - "css": a fixed-position overlay without the Fullscreen API.
+ */
+export type PreviewFullscreenMode = "native" | "css";
+
 export interface PreviewFile {
   source: PreviewSource;
   name: string;
@@ -53,6 +60,8 @@ export interface PreviewToolbarOptions {
   rotate?: boolean;
   download?: boolean;
   fullscreen?: boolean;
+  /** How the built-in fullscreen button works. Defaults to "native". */
+  fullscreenMode?: PreviewFullscreenMode;
   print?: boolean;
   search?: boolean;
   order?: PreviewToolbarActionId[];

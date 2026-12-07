@@ -19,6 +19,9 @@ import type {
   PreviewToolbarOptions
 } from "./types";
 
+const cssFullscreenClass = "ofv-fullscreen-css";
+const cssFullscreenLockClass = "ofv-fullscreen-lock";
+
 export function createViewer(options: PreviewOptions): FileViewer {
   ensureSafeAsyncScheduling();
   const container = resolveContainer(options.container);
@@ -530,6 +533,7 @@ function createToolbar(
     typeof toolbar === "boolean"
       ? { zoom: true, rotate: true, download: true, fullscreen: true, print: true, search: true }
       : toolbar;
+  const fullscreenMode = options.fullscreenMode === "css" ? "css" : "native";
 
   const element = document.createElement("div");
   element.className = "ofv-toolbar";
@@ -560,12 +564,12 @@ function createToolbar(
       length: currentLength,
       viewport,
       queue,
-      element,
       search,
       canCommand: canRunCommand,
       refreshCommandSupport,
       zoom: currentZoom,
-      setZoom
+      setZoom,
+      fullscreen: { toggle: toggleFullscreen, isActive: isFullscreenActive }
     });
 
   const addButton = (
@@ -828,9 +832,35 @@ function createToolbar(
   }
 
   function isFullscreenActive(): boolean {
-    return Boolean(
-      typeof document !== "undefined" && element.parentElement && document.fullscreenElement === element.parentElement
-    );
+    const target = element.parentElement;
+    if (!target) {
+      return false;
+    }
+    if (fullscreenMode === "css") {
+      return target.classList.contains(cssFullscreenClass);
+    }
+    return typeof document !== "undefined" && document.fullscreenElement === target;
+  }
+
+  function toggleFullscreen(): void {
+    const target = element.parentElement;
+    if (!target) {
+      return;
+    }
+    if (fullscreenMode === "css") {
+      const active = target.classList.toggle(cssFullscreenClass);
+      if (typeof document !== "undefined") {
+        document.body?.classList.toggle(cssFullscreenLockClass, active);
+      }
+      updateFullscreenButton();
+      refreshCustomRender();
+      return;
+    }
+    if (typeof document !== "undefined" && document.fullscreenElement === target) {
+      void document.exitFullscreen?.();
+    } else {
+      void target.requestFullscreen?.();
+    }
   }
 
   function updateFullscreenButton() {
@@ -908,6 +938,13 @@ function createToolbar(
       for (const dispose of disposers) {
         dispose();
       }
+      const target = element.parentElement;
+      if (target?.classList.contains(cssFullscreenClass)) {
+        target.classList.remove(cssFullscreenClass);
+        if (typeof document !== "undefined") {
+          document.body?.classList.remove(cssFullscreenLockClass);
+        }
+      }
       element.replaceChildren();
     }
   };
@@ -919,12 +956,12 @@ function createToolbarContext({
   length,
   viewport,
   queue,
-  element,
   search,
   canCommand,
   refreshCommandSupport,
   zoom,
-  setZoom
+  setZoom,
+  fullscreen
 }: {
   file?: PreviewFile;
   index: number;
@@ -937,12 +974,12 @@ function createToolbarContext({
     command: (command: PreviewCommand) => void | boolean | undefined;
     print: () => void | Promise<void>;
   };
-  element: HTMLElement;
   search: ReturnType<typeof createSearchController>;
   canCommand: (command: PreviewCommand) => boolean;
   refreshCommandSupport: () => void;
   zoom?: number;
   setZoom: (zoom?: number) => void;
+  fullscreen: { toggle: () => void; isActive: () => boolean };
 }) {
   return {
     file,
@@ -951,9 +988,7 @@ function createToolbarContext({
     viewport,
     canPrevious: index > 0,
     canNext: index < length - 1,
-    isFullscreen: Boolean(
-      typeof document !== "undefined" && element.parentElement && document.fullscreenElement === element.parentElement
-    ),
+    isFullscreen: fullscreen.isActive(),
     zoom,
     zoomLabel: zoom === undefined ? undefined : formatToolbarZoom(zoom),
     async previous() {
@@ -973,15 +1008,7 @@ function createToolbarContext({
       }
     },
     fullscreen() {
-      const target = element.parentElement;
-      if (!target) {
-        return;
-      }
-      if (typeof document !== "undefined" && document.fullscreenElement === target) {
-        void document.exitFullscreen?.();
-      } else {
-        void target.requestFullscreen?.();
-      }
+      fullscreen.toggle();
     },
     print() {
       void queue.print();
