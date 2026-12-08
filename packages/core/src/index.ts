@@ -6,6 +6,7 @@ export { videoPlugin } from "./plugins/video";
 export type { VideoPluginOptions } from "./plugins/video";
 export { audioPlugin } from "./plugins/audio";
 export { textPlugin } from "./plugins/text";
+export type { TextPluginOptions } from "./plugins/text";
 export { pdfPlugin } from "./plugins/pdf";
 export type { PdfPluginOptions, PdfWebFallbackScripts } from "./plugins/pdf";
 export { epubPlugin } from "./plugins/epub";
