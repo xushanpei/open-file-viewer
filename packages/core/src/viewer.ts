@@ -1316,13 +1316,15 @@ function createSearchController(root: HTMLElement): {
   const markerClass = "ofv-search-match";
 
   const clear = () => {
-    const markers = collectSearchRoots(root).flatMap((searchRoot) => [
+    const searchRoots = collectSearchRoots(root);
+    const markers = searchRoots.flatMap((searchRoot) => [
       ...searchRoot.querySelectorAll(`mark.${markerClass}`)
     ]);
     for (const marker of markers) {
       marker.replaceWith(document.createTextNode(marker.textContent || ""));
     }
-    collectSearchRoots(root).forEach((searchRoot) => searchRoot.normalize());
+    clearSvgSearchMatches(searchRoots, markerClass);
+    searchRoots.forEach((searchRoot) => searchRoot.normalize());
   };
 
   const search = (query: string): number => {
@@ -1332,9 +1334,10 @@ function createSearchController(root: HTMLElement): {
       return 0;
     }
 
-    const textNodes = collectSearchRoots(root).flatMap((searchRoot) => collectSearchableTextNodes(searchRoot));
+    const searchRoots = collectSearchRoots(root);
+    const textNodes = searchRoots.flatMap((searchRoot) => collectSearchableTextNodes(searchRoot));
     let count = 0;
-    let firstMatch: HTMLElement | undefined;
+    let firstMatch: Element | undefined;
 
     for (const node of textNodes) {
       const text = node.nodeValue || "";
@@ -1366,11 +1369,204 @@ function createSearchController(root: HTMLElement): {
       node.replaceWith(fragment);
     }
 
+    const svgResult = searchSvgText(searchRoots, normalizedQuery, markerClass);
+    count += svgResult.count;
+    firstMatch ||= svgResult.firstMatch;
+
     firstMatch?.scrollIntoView?.({ block: "center", inline: "nearest" });
     return count;
   };
 
   return { search, clear };
+}
+
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_GENERATED_MATCH_ATTR = "data-ofv-search-generated";
+const SVG_MATCH_RECT_CLASS = "ofv-search-match-rect";
+
+type SvgTextSegment = { node: Text; start: number; end: number };
+
+/**
+ * SVG text (OFD pages, drawings) cannot host HTML `<mark>` elements, and
+ * per-glyph `<tspan>` layouts split words across text nodes. Search the
+ * concatenated text of each `<text>` run and highlight with SVG-native
+ * `<tspan>` classes plus a backing `<rect>` (#170).
+ */
+function searchSvgText(
+  roots: HTMLElement[],
+  query: string,
+  markerClass: string
+): { count: number; firstMatch?: Element } {
+  const lowerQuery = query.toLowerCase();
+  let count = 0;
+  let firstMatch: Element | undefined;
+
+  for (const textRun of collectSvgTextRuns(roots)) {
+    const segments: SvgTextSegment[] = [];
+    let combined = "";
+    for (const textElement of textRun) {
+      for (const node of collectSvgTextLeafNodes(textElement)) {
+        const value = node.nodeValue || "";
+        segments.push({ node, start: combined.length, end: combined.length + value.length });
+        combined += value;
+      }
+    }
+    const lowerCombined = combined.toLowerCase();
+    const ranges: Array<[number, number]> = [];
+    let index = lowerCombined.indexOf(lowerQuery);
+    while (index >= 0 && lowerQuery.length > 0) {
+      ranges.push([index, index + lowerQuery.length]);
+      index = lowerCombined.indexOf(lowerQuery, index + lowerQuery.length);
+    }
+    if (ranges.length === 0) {
+      continue;
+    }
+
+    // Split each touched text node once, from the end, so earlier offsets stay valid.
+    const pieces = new Map<Text, Array<[number, number]>>();
+    for (const [rangeStart, rangeEnd] of ranges) {
+      for (const segment of segments) {
+        const start = Math.max(rangeStart, segment.start);
+        const end = Math.min(rangeEnd, segment.end);
+        if (start < end) {
+          const list = pieces.get(segment.node) || [];
+          list.push([start - segment.start, end - segment.start]);
+          pieces.set(segment.node, list);
+        }
+      }
+    }
+    for (const [node, nodeRanges] of pieces) {
+      const highlighted = highlightSvgTextNode(node, nodeRanges, markerClass);
+      if (!firstMatch && highlighted[0]) {
+        firstMatch = highlighted[0];
+      }
+    }
+    count += ranges.length;
+  }
+  return { count, firstMatch };
+}
+
+function collectSvgTextRuns(roots: HTMLElement[]): SVGTextElement[][] {
+  const runs: SVGTextElement[][] = [];
+  for (const searchRoot of roots) {
+    for (const svg of searchRoot.querySelectorAll("svg")) {
+      if (svg.parentElement?.closest("svg")) {
+        continue;
+      }
+      const texts = Array.from(svg.querySelectorAll<SVGTextElement>("text")).filter(
+        (text) => !hasHiddenSearchAncestor(text as unknown as HTMLElement, searchRoot)
+      );
+      // Each OFD TextCode becomes its own <text>; treat an <svg> page as one run
+      // so phrases spanning adjacent text objects still match.
+      if (texts.length > 0) {
+        runs.push(texts);
+      }
+    }
+  }
+  return runs;
+}
+
+function collectSvgTextLeafNodes(textElement: SVGTextElement): Text[] {
+  const nodes: Text[] = [];
+  const walker = document.createTreeWalker(textElement, NodeFilter.SHOW_TEXT);
+  let current = walker.nextNode();
+  while (current) {
+    if (current.nodeValue) {
+      nodes.push(current as Text);
+    }
+    current = walker.nextNode();
+  }
+  return nodes;
+}
+
+function highlightSvgTextNode(node: Text, ranges: Array<[number, number]>, markerClass: string): Element[] {
+  const parent = node.parentNode as Element | null;
+  if (!parent) {
+    return [];
+  }
+  const text = node.nodeValue || "";
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  // A per-glyph <tspan> that is fully matched just gets the class.
+  if (
+    parent.localName === "tspan" &&
+    parent.childNodes.length === 1 &&
+    sorted.length === 1 &&
+    sorted[0][0] === 0 &&
+    sorted[0][1] === text.length
+  ) {
+    parent.classList.add(markerClass);
+    appendSvgMatchRect(parent);
+    return [parent];
+  }
+  const fragment = document.createDocumentFragment();
+  const created: Element[] = [];
+  let cursor = 0;
+  for (const [start, end] of sorted) {
+    if (start > cursor) {
+      fragment.append(document.createTextNode(text.slice(cursor, start)));
+    }
+    const span = document.createElementNS(SVG_NAMESPACE, "tspan");
+    span.setAttribute("class", markerClass);
+    span.setAttribute(SVG_GENERATED_MATCH_ATTR, "true");
+    span.textContent = text.slice(start, end);
+    fragment.append(span);
+    created.push(span);
+    cursor = end;
+  }
+  if (cursor < text.length) {
+    fragment.append(document.createTextNode(text.slice(cursor)));
+  }
+  node.replaceWith(fragment);
+  created.forEach((span) => appendSvgMatchRect(span));
+  return created;
+}
+
+function appendSvgMatchRect(span: Element): void {
+  const textElement = span.closest("text");
+  const graphics = span as unknown as { getBBox?: () => DOMRect };
+  if (!textElement || typeof graphics.getBBox !== "function") {
+    return;
+  }
+  let box: DOMRect;
+  try {
+    box = graphics.getBBox();
+  } catch {
+    return;
+  }
+  if (!box || !(box.width > 0) || !(box.height > 0)) {
+    return;
+  }
+  const rect = document.createElementNS(SVG_NAMESPACE, "rect");
+  rect.setAttribute("class", SVG_MATCH_RECT_CLASS);
+  rect.setAttribute("x", String(box.x));
+  rect.setAttribute("y", String(box.y));
+  rect.setAttribute("width", String(box.width));
+  rect.setAttribute("height", String(box.height));
+  const transform = textElement.getAttribute("transform");
+  if (transform) {
+    rect.setAttribute("transform", transform);
+  }
+  textElement.parentNode?.insertBefore(rect, textElement);
+}
+
+function clearSvgSearchMatches(roots: HTMLElement[], markerClass: string): void {
+  for (const searchRoot of roots) {
+    for (const rect of searchRoot.querySelectorAll(`svg rect.${SVG_MATCH_RECT_CLASS}`)) {
+      rect.remove();
+    }
+    for (const span of searchRoot.querySelectorAll(`svg tspan.${markerClass}`)) {
+      if (span.getAttribute(SVG_GENERATED_MATCH_ATTR) === "true") {
+        const parent = span.parentNode;
+        span.replaceWith(document.createTextNode(span.textContent || ""));
+        parent?.normalize();
+      } else {
+        span.classList.remove(markerClass);
+        if (!span.getAttribute("class")) {
+          span.removeAttribute("class");
+        }
+      }
+    }
+  }
 }
 
 function collectSearchRoots(root: HTMLElement): HTMLElement[] {
@@ -1397,6 +1593,10 @@ function collectSearchableTextNodes(root: HTMLElement): Text[] {
         return NodeFilter.FILTER_REJECT;
       }
       if (["SCRIPT", "STYLE", "TEXTAREA", "INPUT", "BUTTON"].includes(parent.tagName)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      // SVG text is searched separately; HTML <mark> inside SVG is not rendered.
+      if ((parent.namespaceURI === SVG_NAMESPACE || parent.closest("svg")) && !parent.closest("foreignObject")) {
         return NodeFilter.FILTER_REJECT;
       }
       if (hasHiddenSearchAncestor(parent, root)) {

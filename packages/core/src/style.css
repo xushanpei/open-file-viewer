@@ -422,6 +422,18 @@
   background: rgba(251, 191, 36, 0.36);
 }
 
+/* SVG text (OFD, drawings) cannot render HTML <mark>; matches are SVG tspans
+   with a backing rect painted behind the glyphs. */
+svg .ofv-search-match-rect {
+  fill: rgba(250, 204, 21, 0.55);
+  pointer-events: none;
+}
+
+svg tspan.ofv-search-match {
+  text-decoration: underline;
+  text-decoration-color: #d97706;
+}
+
 .ofv-print-frame {
   position: fixed;
   right: 0;

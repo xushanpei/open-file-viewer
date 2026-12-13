@@ -919,6 +919,69 @@ describe("createViewer", () => {
     viewer.destroy();
   });
 
+  it("searches SVG text split into per-glyph tspans without injecting HTML marks (#170)", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const svgNs = "http://www.w3.org/2000/svg";
+
+    const plugin: PreviewPlugin = {
+      name: "ofd-like",
+      match: () => true,
+      render(ctx) {
+        const svg = document.createElementNS(svgNs, "svg");
+        // OFD renders DeltaX text as one <tspan> per glyph.
+        const glyphText = document.createElementNS(svgNs, "text");
+        for (const char of Array.from("发票号码")) {
+          const span = document.createElementNS(svgNs, "tspan");
+          span.textContent = char;
+          glyphText.append(span);
+        }
+        // Plain TextCode without DeltaX renders as a single text node.
+        const plainText = document.createElementNS(svgNs, "text");
+        plainText.textContent = "合计金额";
+        svg.append(glyphText, plainText);
+        ctx.viewport.append(svg);
+        return { destroy: vi.fn() };
+      }
+    };
+
+    const viewer = createViewer({
+      container,
+      file: new Blob(["ofd"], { type: "application/ofd" }),
+      fileName: "invoice.ofd",
+      toolbar: true,
+      plugins: [plugin]
+    });
+
+    await waitFor(() => Boolean(container.querySelector("svg text")));
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search preview text"]')!;
+    const search = (value: string) => {
+      searchInput.value = value;
+      searchInput.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    };
+
+    search("票号");
+    expect(container.querySelector(".ofv-toolbar-search-count")?.textContent).toBe("1");
+    expect(container.querySelectorAll("svg mark")).toHaveLength(0);
+    expect(Array.from(container.querySelectorAll("svg tspan.ofv-search-match")).map((node) => node.textContent)).toEqual([
+      "票",
+      "号"
+    ]);
+
+    search("金");
+    expect(container.querySelector(".ofv-toolbar-search-count")?.textContent).toBe("1");
+    expect(container.querySelector("svg text:last-child")?.textContent).toBe("合计金额");
+    expect(container.querySelector("svg tspan.ofv-search-match")?.textContent).toBe("金");
+    // Previous glyph highlights are cleared and text stays intact.
+    expect(container.querySelector("svg text")?.textContent).toBe("发票号码");
+
+    search("");
+    expect(container.querySelectorAll(".ofv-search-match")).toHaveLength(0);
+    expect(container.querySelector("svg text:last-child")?.childNodes).toHaveLength(1);
+
+    viewer.destroy();
+  });
+
   it("resets command support and zoom state when navigating between different preview types", async () => {
     const container = document.createElement("div");
     document.body.append(container);
