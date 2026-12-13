@@ -3763,6 +3763,55 @@ describe("officePlugin", () => {
     expect(slide?.style.width).toBe("");
   });
 
+  it("does not loop forever when PPTX layout normalization mutates slide DOM (#168)", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const viewer = createViewer({
+      container,
+      file: await createMinimalPptx(),
+      fileName: "freeze.pptx",
+      plugins: [officePlugin()]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pptx-viewer > div[data-slide-index]")));
+
+    // Renderer DOM churn (e.g. lazy slide mount) must settle instead of
+    // re-triggering normalization in an unbounded microtask loop.
+    const deck = container.querySelector<HTMLElement>(".ofv-pptx-viewer")!;
+    const slide = deck.firstElementChild as HTMLElement;
+    for (let index = 0; index < 20; index += 1) {
+      slide.append(document.createElement("span"));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(container.querySelector(".ofv-pptx-viewer")).not.toBeNull();
+
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    viewer.destroy();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("skips PowerPoint hidden slides by default and can show them on demand (#184)", async () => {
+    const renderedSlides = async (options?: Parameters<typeof officePlugin>[0]) => {
+      openPptx.mockClear();
+      const container = document.createElement("div");
+      document.body.append(container);
+      const viewer = createViewer({
+        container,
+        file: await createPptxWithHiddenSlide(),
+        fileName: "hidden.pptx",
+        plugins: [officePlugin(options)]
+      });
+      await waitFor(() => openPptx.mock.calls.length > 0);
+      const data = openPptx.mock.calls.at(-1)![0] as ArrayBuffer;
+      const zip = await JSZip.loadAsync(data);
+      const presentation = (await zip.file("ppt/presentation.xml")?.async("text")) || "";
+      viewer.destroy();
+      return Array.from(presentation.matchAll(/r:id="(rId\d+)"/g)).map((match) => match[1]);
+    };
+
+    expect(await renderedSlides()).toEqual(["rId1", "rId3"]);
+    expect(await renderedSlides({ pptx: { showHiddenSlides: true } })).toEqual(["rId1", "rId2", "rId3"]);
+  });
+
   it("matches inherited placeholder font sizes by layout placeholder index", async () => {
     const container = document.createElement("div");
     document.body.append(container);
@@ -5638,6 +5687,43 @@ async function createMinimalPptx(): Promise<Blob> {
       </p:notes>`
   );
   zip.file("ppt/media/image1.png", "png");
+  return zip.generateAsync({
+    type: "blob",
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  });
+}
+
+async function createPptxWithHiddenSlide(): Promise<Blob> {
+  const zip = new JSZip();
+  const slideXml = (text: string, hidden = false) => `<?xml version="1.0" encoding="UTF-8"?>
+    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"${hidden ? ' show="0"' : ""}>
+      <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+    </p:sld>`;
+  zip.file(
+    "ppt/presentation.xml",
+    `<?xml version="1.0" encoding="UTF-8"?>
+      <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <p:sldIdLst>
+          <p:sldId id="256" r:id="rId1"/>
+          <p:sldId id="257" r:id="rId2"/>
+          <p:sldId id="258" r:id="rId3"/>
+        </p:sldIdLst>
+      </p:presentation>`
+  );
+  zip.file(
+    "ppt/_rels/presentation.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+        <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>
+      </Relationships>`
+  );
+  zip.file("ppt/slides/slide1.xml", slideXml("Visible one"));
+  zip.file("ppt/slides/slide2.xml", slideXml("Hidden two", true));
+  zip.file("ppt/slides/slide3.xml", slideXml("Visible three"));
   return zip.generateAsync({
     type: "blob",
     mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation"

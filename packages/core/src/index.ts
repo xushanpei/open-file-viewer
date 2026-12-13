@@ -15,6 +15,7 @@ export type {
   OfficeConversionContext,
   OfficeConversionResult,
   OfficePluginOptions,
+  OfficePptxOptions,
   OfficeRemoteConversionContext
 } from "./plugins/office";
 export { ofdPlugin } from "./plugins/ofd";

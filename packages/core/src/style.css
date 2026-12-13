@@ -2959,7 +2959,10 @@
   box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
-  overflow: auto;
+  /* Slides are clipped to their canvas like PowerPoint; the deck container owns
+     scrolling. Per-slide auto overflow showed a scrollbar under every slide at
+     100% zoom from sub-pixel overflow (#178). */
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 
