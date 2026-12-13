@@ -745,6 +745,8 @@ async function renderDocx(
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     await normalizeDocxLayout(content, arrayBuffer, styleContainer);
     sanitizeDocxPreview(content);
+    await markDocxRepeatedTableHeaders(content, arrayBuffer);
+    await repairDocxVmlShapes(content, arrayBuffer);
     const shouldUseTextboxFallback =
       (await docxPreviewLooksBlank(content, arrayBuffer)) ||
       (await docxPreviewMissesRichTextboxContent(content, arrayBuffer)) ||
@@ -3532,7 +3534,8 @@ function splitDocxFlowBlockToFit(block: HTMLElement, page: HTMLElement, nominalH
 
 function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominalHeight: number): HTMLTableElement | undefined {
   const rows = Array.from(table.rows);
-  if (rows.length < 2) {
+  const headerRowCount = countLeadingDocxHeaderRows(rows);
+  if (rows.length - headerRowCount < 2) {
     return undefined;
   }
 
@@ -3551,7 +3554,7 @@ function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominal
   if (lastFittingIndex > splitIndex && lastFittingIndex < rows.length) {
     splitIndex = lastFittingIndex;
   }
-  if (splitIndex <= 0 || splitIndex >= rows.length) {
+  if (splitIndex <= headerRowCount || splitIndex >= rows.length) {
     return undefined;
   }
 
@@ -3586,6 +3589,22 @@ function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominal
       continuation.append(row);
     }
   }
+  if (headerRowCount > 0) {
+    // Word repeats rows flagged with <w:tblHeader/> at the top of every page
+    // the table continues onto (#166).
+    const repeatedHeader = document.createElement("thead");
+    repeatedHeader.dataset.ofvDocxRepeatedHeader = "true";
+    for (const row of rows.slice(0, headerRowCount)) {
+      const clone = row.cloneNode(true) as HTMLTableRowElement;
+      clone.removeAttribute("id");
+      clone.querySelectorAll<HTMLElement>("[id]").forEach((element) => element.removeAttribute("id"));
+      repeatedHeader.append(clone);
+    }
+    const firstRowContainer = Array.from(continuation.children).find(
+      (child) => child instanceof HTMLTableRowElement || /^(TBODY|TFOOT)$/.test(child.tagName)
+    );
+    continuation.insertBefore(repeatedHeader, firstRowContainer || null);
+  }
   const firstContinuationRow = rows[splitIndex];
   if (firstContinuationRow) {
     for (const placement of crossingCells.sort((left, right) => left.columnIndex - right.columnIndex)) {
@@ -3611,6 +3630,437 @@ type DocxTableCellPlacement = {
   columnIndex: number;
   rowSpan: number;
 };
+
+const DOCX_HEADER_ROW_ATTR = "ofvDocxHeaderRow";
+
+function countLeadingDocxHeaderRows(rows: HTMLTableRowElement[]): number {
+  let count = 0;
+  for (const row of rows) {
+    if (row.dataset[DOCX_HEADER_ROW_ATTR] !== "true") {
+      break;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function isOfficeOnOffTrue(element: Element): boolean {
+  const value = getXmlAttribute(element, "val");
+  return value === null || !["0", "false", "off"].includes(value.toLowerCase());
+}
+
+function childElementsByLocalName(element: Element, localName: string): Element[] {
+  return Array.from(element.children).filter((child) => child.localName === localName);
+}
+
+/**
+ * docx-preview parses `<w:tblHeader/>` but renders those rows as ordinary body
+ * rows. Map body tables back to `word/document.xml` (document order) and move
+ * the leading header rows into a `<thead>` so pagination can repeat them (#166).
+ */
+async function markDocxRepeatedTableHeaders(content: HTMLElement, arrayBuffer: ArrayBuffer): Promise<void> {
+  let xml: string | undefined;
+  try {
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    xml = await zip.file("word/document.xml")?.async("text");
+  } catch {
+    return;
+  }
+  if (!xml || !xml.includes("tblHeader")) {
+    return;
+  }
+  const xmlDocument = parseOfficeXml(xml);
+  if (!xmlDocument) {
+    return;
+  }
+  const xmlTables = Array.from(xmlDocument.getElementsByTagName("*")).filter((element) => element.localName === "tbl");
+  const domTables = Array.from(content.querySelectorAll<HTMLTableElement>("table")).filter(
+    (table) => !table.closest("header, footer")
+  );
+  // Only trust the positional mapping when every source table was rendered.
+  if (xmlTables.length === 0 || xmlTables.length !== domTables.length) {
+    return;
+  }
+  xmlTables.forEach((xmlTable, index) => {
+    const xmlRows = childElementsByLocalName(xmlTable, "tr");
+    let headerCount = 0;
+    for (const xmlRow of xmlRows) {
+      const rowProperties = childElementsByLocalName(xmlRow, "trPr")[0];
+      const header = rowProperties ? childElementsByLocalName(rowProperties, "tblHeader")[0] : undefined;
+      if (!header || !isOfficeOnOffTrue(header)) {
+        break;
+      }
+      headerCount += 1;
+    }
+    const table = domTables[index]!;
+    const domRows = Array.from(table.rows).filter((row) => row.closest("table") === table);
+    if (headerCount === 0 || headerCount >= xmlRows.length || domRows.length !== xmlRows.length) {
+      return;
+    }
+    const headerRows = domRows.slice(0, headerCount);
+    const head = table.tHead || table.createTHead();
+    for (const row of headerRows) {
+      row.dataset[DOCX_HEADER_ROW_ATTR] = "true";
+      head.append(row);
+    }
+  });
+}
+
+const VML_NAMESPACE = "urn:schemas-microsoft-com:vml";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const VML_SHAPE_NAMES = new Set(["shape", "line", "rect", "oval", "roundrect"]);
+
+type DocxVmlSpec = {
+  kind: "path" | "line" | "rect" | "oval" | "roundrect";
+  path?: string;
+  coordWidth: number;
+  coordHeight: number;
+  coordLeft: number;
+  coordTop: number;
+  fill: string;
+  stroke: string;
+  strokeWidthPt: number;
+  from?: [number, number];
+  to?: [number, number];
+};
+
+/**
+ * docx-preview renders VML shapes (common in Chinese official-document red
+ * headers) without paths or attribute-level stroke colors, so stars and red
+ * rules disappear. Rebuild the SVG for each VML shape it emitted (#175).
+ */
+async function repairDocxVmlShapes(content: HTMLElement, arrayBuffer: ArrayBuffer): Promise<void> {
+  const candidates = Array.from(content.querySelectorAll<SVGSVGElement>("svg[style]")).filter(
+    (svg) => svg.dataset.ofvVml !== "true"
+  );
+  if (candidates.length === 0) {
+    return;
+  }
+  let specs: Map<string, DocxVmlSpec>;
+  try {
+    specs = await collectDocxVmlSpecs(arrayBuffer);
+  } catch {
+    return;
+  }
+  if (specs.size === 0) {
+    return;
+  }
+  for (const svg of candidates) {
+    const spec = specs.get(normalizeVmlStyleKey(svg.getAttribute("style") || ""));
+    if (spec) {
+      renderDocxVmlSpec(svg, spec);
+    }
+  }
+}
+
+function normalizeVmlStyleKey(style: string): string {
+  return style.replace(/\s+/g, "").replace(/;+$/, "").toLowerCase();
+}
+
+async function collectDocxVmlSpecs(arrayBuffer: ArrayBuffer): Promise<Map<string, DocxVmlSpec>> {
+  const zip = await JSZip.loadAsync(arrayBuffer);
+  const parts = Object.values(zip.files).filter(
+    (entry) => !entry.dir && /^word\/(?:document|header\d*|footer\d*)\.xml$/i.test(entry.name)
+  );
+  const specs = new Map<string, DocxVmlSpec>();
+  for (const part of parts) {
+    const xml = await part.async("text");
+    if (!xml.includes(VML_NAMESPACE)) {
+      continue;
+    }
+    const xmlDocument = parseOfficeXml(xml);
+    if (!xmlDocument) {
+      continue;
+    }
+    const vmlElements = Array.from(xmlDocument.getElementsByTagNameNS(VML_NAMESPACE, "*"));
+    const shapeTypes = new Map<string, Element>();
+    for (const element of vmlElements) {
+      if (element.localName === "shapetype") {
+        const id = element.getAttribute("id");
+        if (id) {
+          shapeTypes.set(id, element);
+        }
+      }
+    }
+    for (const element of vmlElements) {
+      if (!VML_SHAPE_NAMES.has(element.localName)) {
+        continue;
+      }
+      const style = element.getAttribute("style");
+      const spec = style ? parseDocxVmlSpec(element, shapeTypes) : undefined;
+      if (style && spec) {
+        specs.set(normalizeVmlStyleKey(style), spec);
+      }
+    }
+  }
+  return specs;
+}
+
+function parseDocxVmlSpec(element: Element, shapeTypes: Map<string, Element>): DocxVmlSpec | undefined {
+  // Text boxes and pictures are already rendered by docx-preview; only repair pure vector shapes.
+  const hasRenderedContent = Array.from(element.getElementsByTagName("*")).some(
+    (child) => child.namespaceURI === VML_NAMESPACE && (child.localName === "textbox" || child.localName === "imagedata")
+  );
+  if (hasRenderedContent) {
+    return undefined;
+  }
+  const typeRef = element.getAttribute("type")?.replace(/^#/, "");
+  const shapeType = typeRef ? shapeTypes.get(typeRef) : undefined;
+  const attr = (name: string) => element.getAttribute(name) ?? shapeType?.getAttribute(name) ?? null;
+  const vmlChild = (name: string) =>
+    Array.from(element.children).find((child) => child.namespaceURI === VML_NAMESPACE && child.localName === name) ||
+    Array.from(shapeType?.children || []).find((child) => child.namespaceURI === VML_NAMESPACE && child.localName === name);
+
+  const strokeChild = vmlChild("stroke");
+  const fillChild = vmlChild("fill");
+  const filled = !/^(?:f|false|0)$/i.test(attr("filled") || "t") && fillChild?.getAttribute("on") !== "f";
+  const stroked = !/^(?:f|false|0)$/i.test(attr("stroked") || "t") && strokeChild?.getAttribute("on") !== "f";
+  const fill = filled ? normalizeVmlColor(fillChild?.getAttribute("color") || attr("fillcolor"), "#ffffff") : "none";
+  const stroke = stroked ? normalizeVmlColor(strokeChild?.getAttribute("color") || attr("strokecolor"), "#000000") : "none";
+  const strokeWidthPt = parseVmlLengthPt(strokeChild?.getAttribute("weight") || attr("strokeweight")) ?? 0.75;
+  const [coordWidth, coordHeight] = parseVmlPair(attr("coordsize"), [21600, 21600]);
+  const [coordLeft, coordTop] = parseVmlPair(attr("coordorigin"), [0, 0]);
+  const base = { coordWidth, coordHeight, coordLeft, coordTop, fill, stroke, strokeWidthPt };
+
+  switch (element.localName) {
+    case "line": {
+      const from = parseVmlPointPt(element.getAttribute("from"));
+      const to = parseVmlPointPt(element.getAttribute("to"));
+      return from && to ? { ...base, kind: "line", fill: "none", from, to } : undefined;
+    }
+    case "rect":
+    case "oval":
+    case "roundrect":
+      return { ...base, kind: element.localName };
+    case "shape": {
+      const path = attr("path");
+      if (path && coordWidth > 0 && coordHeight > 0) {
+        const d = convertVmlPathToSvg(path);
+        return d ? { ...base, kind: "path", path: d } : undefined;
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+const VML_NAMED_COLORS: Record<string, string> = {
+  red: "#ff0000",
+  black: "#000000",
+  white: "#ffffff",
+  blue: "#0000ff",
+  green: "#008000",
+  yellow: "#ffff00",
+  gray: "#808080",
+  grey: "#808080",
+  silver: "#c0c0c0",
+  maroon: "#800000",
+  navy: "#000080",
+  purple: "#800080",
+  teal: "#008080",
+  olive: "#808000",
+  lime: "#00ff00",
+  aqua: "#00ffff",
+  fuchsia: "#ff00ff"
+};
+
+function normalizeVmlColor(value: string | null | undefined, fallback: string): string {
+  const token = value?.trim().split(/\s+/)[0]?.toLowerCase();
+  if (!token) {
+    return fallback;
+  }
+  if (/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(token)) {
+    return token;
+  }
+  if (/^[0-9a-f]{6}$/i.test(token)) {
+    return `#${token}`;
+  }
+  return VML_NAMED_COLORS[token] || fallback;
+}
+
+function parseVmlLengthPt(value: string | null | undefined): number | undefined {
+  const match = value?.trim().match(/^(-?\d*\.?\d+)\s*(pt|px|in|cm|mm|emu)?$/i);
+  if (!match) {
+    return undefined;
+  }
+  const amount = Number.parseFloat(match[1]!);
+  switch (match[2]?.toLowerCase()) {
+    case "pt":
+      return amount;
+    case "in":
+      return amount * 72;
+    case "cm":
+      return (amount * 72) / 2.54;
+    case "mm":
+      return (amount * 72) / 25.4;
+    case "emu":
+      return amount / 12700;
+    default:
+      // Unitless VML measurements are CSS pixels.
+      return amount * 0.75;
+  }
+}
+
+function parseVmlPair(value: string | null, fallback: [number, number]): [number, number] {
+  if (!value) {
+    return fallback;
+  }
+  const [first, second] = value.split(",").map((part) => Number.parseFloat(part.trim()));
+  return [Number.isFinite(first) ? first! : fallback[0], Number.isFinite(second) ? second! : fallback[1]];
+}
+
+function parseVmlPointPt(value: string | null): [number, number] | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const [x, y] = value.split(",").map((part) => (part.trim() ? parseVmlLengthPt(part) : 0));
+  return x !== undefined && y !== undefined ? [x, y] : undefined;
+}
+
+/** Convert the common subset of VML path commands into SVG path data. */
+function convertVmlPathToSvg(path: string): string | undefined {
+  // Commands may be concatenated without separators (e.g. "xe"); split letter
+  // runs into the known VML command names before reading parameters.
+  const tokens = (path.match(/[a-z]+|[^a-z]+/gi) || []).flatMap((token) =>
+    /^[a-z]+$/i.test(token.trim())
+      ? token.trim().match(/nf|ns|ae|al|at|ar|wa|wr|qx|qy|qb|[mlcxetrv]|./gi) || []
+      : [token]
+  );
+  const commands: string[] = [];
+  let x = 0;
+  let y = 0;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const command = tokens[index]!.trim().toLowerCase();
+    if (!/^[a-z]+$/.test(command)) {
+      continue;
+    }
+    const next = tokens[index + 1];
+    const params = next && !/^[a-z]+$/i.test(next.trim())
+      ? next.split(",").flatMap((part) => {
+          const values = part.trim().split(/\s+/).filter(Boolean);
+          return values.length > 0 ? values.map(Number) : [0];
+        })
+      : [];
+    if (params.some((value) => !Number.isFinite(value))) {
+      return undefined;
+    }
+    const pairs = (size: number) => {
+      const groups: number[][] = [];
+      for (let offset = 0; offset + size <= params.length; offset += size) {
+        groups.push(params.slice(offset, offset + size));
+      }
+      return groups;
+    };
+    switch (command) {
+      case "m":
+      case "t":
+        for (const [px = 0, py = 0] of pairs(2).slice(0, 1)) {
+          x = command === "t" ? x + px : px;
+          y = command === "t" ? y + py : py;
+          commands.push(`M ${x} ${y}`);
+        }
+        break;
+      case "l":
+      case "r":
+        for (const [px = 0, py = 0] of pairs(2)) {
+          x = command === "r" ? x + px : px;
+          y = command === "r" ? y + py : py;
+          commands.push(`L ${x} ${y}`);
+        }
+        break;
+      case "c":
+      case "v":
+        for (const [x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] of pairs(6)) {
+          const ox = command === "v" ? x : 0;
+          const oy = command === "v" ? y : 0;
+          commands.push(`C ${ox + x1} ${oy + y1} ${ox + x2} ${oy + y2} ${ox + x3} ${oy + y3}`);
+          x = ox + x3;
+          y = oy + y3;
+        }
+        break;
+      case "qx":
+      case "qy": {
+        let horizontalFirst = command === "qx";
+        const kappa = 0.5523;
+        for (const [px = 0, py = 0] of pairs(2)) {
+          const c1 = horizontalFirst ? [x + (px - x) * kappa, y] : [x, y + (py - y) * kappa];
+          const c2 = horizontalFirst ? [px, py - (py - y) * kappa] : [px - (px - x) * kappa, py];
+          commands.push(`C ${c1[0]} ${c1[1]} ${c2[0]} ${c2[1]} ${px} ${py}`);
+          x = px;
+          y = py;
+          horizontalFirst = !horizontalFirst;
+        }
+        break;
+      }
+      case "x":
+        commands.push("Z");
+        break;
+      case "e":
+      case "nf":
+      case "ns":
+        break;
+      default:
+        // Arcs and other rarely used commands are not supported; keep the
+        // renderer output instead of drawing a wrong shape.
+        return undefined;
+    }
+  }
+  return commands.length > 0 ? commands.join(" ") : undefined;
+}
+
+function renderDocxVmlSpec(svg: SVGSVGElement, spec: DocxVmlSpec): void {
+  svg.replaceChildren();
+  svg.dataset.ofvVml = "true";
+  svg.style.overflow = "visible";
+  const strokeWidth = `${spec.strokeWidthPt}pt`;
+  if (spec.kind === "line" && spec.from && spec.to) {
+    const [x1, y1] = spec.from;
+    const [x2, y2] = spec.to;
+    svg.style.width = svg.style.width || `${Math.max(Math.abs(x2 - x1), spec.strokeWidthPt)}pt`;
+    svg.style.height = svg.style.height || `${Math.max(Math.abs(y2 - y1), spec.strokeWidthPt)}pt`;
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", `${x1}pt`);
+    line.setAttribute("y1", `${y1}pt`);
+    line.setAttribute("x2", `${x2}pt`);
+    line.setAttribute("y2", `${y2}pt`);
+    line.setAttribute("stroke", spec.stroke);
+    line.setAttribute("stroke-width", strokeWidth);
+    svg.append(line);
+    return;
+  }
+
+  svg.setAttribute("viewBox", `${spec.coordLeft} ${spec.coordTop} ${spec.coordWidth} ${spec.coordHeight}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  let shape: SVGElement;
+  if (spec.kind === "path" && spec.path) {
+    shape = document.createElementNS(SVG_NS, "path");
+    shape.setAttribute("d", spec.path);
+  } else if (spec.kind === "oval") {
+    shape = document.createElementNS(SVG_NS, "ellipse");
+    shape.setAttribute("cx", String(spec.coordLeft + spec.coordWidth / 2));
+    shape.setAttribute("cy", String(spec.coordTop + spec.coordHeight / 2));
+    shape.setAttribute("rx", String(spec.coordWidth / 2));
+    shape.setAttribute("ry", String(spec.coordHeight / 2));
+  } else {
+    shape = document.createElementNS(SVG_NS, "rect");
+    shape.setAttribute("x", String(spec.coordLeft));
+    shape.setAttribute("y", String(spec.coordTop));
+    shape.setAttribute("width", String(spec.coordWidth));
+    shape.setAttribute("height", String(spec.coordHeight));
+    if (spec.kind === "roundrect") {
+      const radius = Math.min(spec.coordWidth, spec.coordHeight) * 0.1;
+      shape.setAttribute("rx", String(radius));
+      shape.setAttribute("ry", String(radius));
+    }
+  }
+  shape.setAttribute("fill", spec.fill);
+  shape.setAttribute("stroke", spec.stroke);
+  shape.setAttribute("stroke-width", strokeWidth);
+  // Keep the authored stroke weight despite the non-uniform viewBox scaling.
+  shape.setAttribute("vector-effect", "non-scaling-stroke");
+  svg.append(shape);
+}
 
 function mapDocxTableCellPlacements(rows: HTMLTableRowElement[]): Map<HTMLTableCellElement, DocxTableCellPlacement> {
   const placements = new Map<HTMLTableCellElement, DocxTableCellPlacement>();

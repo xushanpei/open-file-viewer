@@ -2248,6 +2248,138 @@ describe("officePlugin", () => {
     expect(css).toContain('--docx-minorEastAsia-font: "宋体"');
   });
 
+  it("repeats Word table header rows on DOCX continuation pages (#166)", async () => {
+    const rowHeight = 50;
+    renderDocxAsync.mockImplementationOnce(async (_data: unknown, bodyContainer: HTMLElement) => {
+      const wrapper = document.createElement("div");
+      wrapper.className = "ofv-docx-wrapper";
+      const page = document.createElement("section");
+      page.className = "ofv-docx";
+      page.style.width = "600px";
+      page.style.minHeight = "400px";
+      page.style.padding = "50px";
+      const article = document.createElement("article");
+      const intro = document.createElement("p");
+      intro.textContent = "Intro";
+      intro.getBoundingClientRect = () => new DOMRect(0, 0, 500, 100);
+      const table = document.createElement("table");
+      table.getBoundingClientRect = () => new DOMRect(0, 110, 500, table.rows.length * rowHeight);
+      const body = table.createTBody();
+      ["Header", "Row 1", "Row 2", "Row 3", "Row 4", "Row 5", "Row 6"].forEach((text) => {
+        const row = body.insertRow();
+        row.insertCell().textContent = text;
+        row.getBoundingClientRect = () => {
+          const position = Array.from((row.closest("table") as HTMLTableElement).rows).indexOf(row);
+          return new DOMRect(0, 110 + position * rowHeight, 500, rowHeight);
+        };
+      });
+      article.append(intro, table);
+      page.append(article);
+      wrapper.append(page);
+      bodyContainer.append(wrapper);
+    });
+
+    const rowXml = (text: string, header = false) =>
+      `<w:tr>${header ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc></w:tr>`;
+    const zip = new JSZip();
+    zip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:r><w:t>Intro</w:t></w:r></w:p>
+        <w:tbl>${rowXml("Header", true)}${[1, 2, 3, 4, 5, 6].map((index) => rowXml(`Row ${index}`)).join("")}</w:tbl>
+      </w:body></w:document>`
+    );
+    const container = document.createElement("div");
+    document.body.append(container);
+    const viewer = createViewer({
+      container,
+      file: await zip.generateAsync({
+        type: "blob",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      }),
+      fileName: "repeat-header.docx",
+      plugins: [officePlugin()]
+    });
+
+    await waitFor(() => container.querySelectorAll("section.ofv-docx").length === 2);
+    const tables = Array.from(container.querySelectorAll<HTMLTableElement>("section.ofv-docx table"));
+    expect(tables).toHaveLength(2);
+    expect(tables[0]!.tHead?.textContent).toBe("Header");
+    expect(Array.from(tables[0]!.rows).map((row) => row.textContent)).toEqual(["Header", "Row 1", "Row 2", "Row 3"]);
+    expect(tables[1]!.tHead?.dataset.ofvDocxRepeatedHeader).toBe("true");
+    expect(Array.from(tables[1]!.rows).map((row) => row.textContent)).toEqual(["Header", "Row 4", "Row 5", "Row 6"]);
+    viewer.destroy();
+  });
+
+  it("rebuilds VML stars and rules that docx-preview leaves empty (#175)", async () => {
+    const starStyle = "position:absolute;margin-left:200pt;margin-top:120pt;width:24pt;height:24pt;z-index:3";
+    const lineStyle = "position:absolute;z-index:2";
+    renderDocxAsync.mockImplementationOnce(async (_data: unknown, bodyContainer: HTMLElement) => {
+      const wrapper = document.createElement("div");
+      wrapper.className = "ofv-docx-wrapper";
+      const page = document.createElement("section");
+      page.className = "ofv-docx";
+      page.style.width = "794px";
+      page.style.height = "1123px";
+      const article = document.createElement("article");
+      const paragraph = document.createElement("p");
+      paragraph.textContent = "关于深入开展保密教育的通知";
+      // docx-preview output: an empty <g> for path shapes, an unstroked <line> for rules.
+      const svgNs = "http://www.w3.org/2000/svg";
+      const star = document.createElementNS(svgNs, "svg");
+      star.setAttribute("style", starStyle);
+      star.append(document.createElementNS(svgNs, "g"));
+      const rule = document.createElementNS(svgNs, "svg");
+      rule.setAttribute("style", lineStyle);
+      const ruleLine = document.createElementNS(svgNs, "line");
+      ruleLine.setAttribute("x1", "0");
+      ruleLine.setAttribute("x2", "442.2pt");
+      rule.append(ruleLine);
+      paragraph.append(star, rule);
+      article.append(paragraph);
+      page.append(article);
+      wrapper.append(page);
+      bodyContainer.append(wrapper);
+    });
+
+    const zip = new JSZip();
+    zip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><w:body>
+        <w:p><w:r><w:pict>
+          <v:shapetype id="_x0000_t12" coordsize="21600,21600" o:spt="12"
+            path="m10800,l8280,8259,,8259,6720,13405,4200,21600,10800,16538,17400,21600,14880,13405,21600,8259,13320,8259xe"/>
+          <v:shape id="_x0000_s1026" type="#_x0000_t12" style="${starStyle}" fillcolor="red" stroked="f"/>
+          <v:line id="_x0000_s1027" style="${lineStyle}" from="0,0" to="442.2pt,0" strokecolor="red" strokeweight="2.25pt"/>
+        </w:pict></w:r><w:r><w:t>关于深入开展保密教育的通知</w:t></w:r></w:p>
+      </w:body></w:document>`
+    );
+    const container = document.createElement("div");
+    document.body.append(container);
+    const viewer = createViewer({
+      container,
+      file: await zip.generateAsync({
+        type: "blob",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      }),
+      fileName: "red-header.docx",
+      plugins: [officePlugin()]
+    });
+
+    await waitFor(() => container.querySelectorAll("svg[data-ofv-vml='true']").length === 2);
+    const starPath = container.querySelector("svg[data-ofv-vml='true'] path");
+    expect(starPath?.getAttribute("fill")).toBe("#ff0000");
+    expect(starPath?.getAttribute("stroke")).toBe("none");
+    expect(starPath?.getAttribute("d")).toMatch(/^M 10800 0 L 8280 8259 L 0 8259 .* Z$/);
+    expect(starPath?.closest("svg")?.getAttribute("viewBox")).toBe("0 0 21600 21600");
+    const line = container.querySelector("svg[data-ofv-vml='true'] line");
+    expect(line?.getAttribute("stroke")).toBe("#ff0000");
+    expect(line?.getAttribute("stroke-width")).toBe("2.25pt");
+    expect(line?.getAttribute("x2")).toBe("442.2pt");
+    viewer.destroy();
+  });
+
   it("moves overflowing DOCX flow blocks onto continuation pages", async () => {
     renderDocxAsync.mockImplementationOnce(async (_data: unknown, bodyContainer: HTMLElement) => {
       const wrapper = document.createElement("div");
