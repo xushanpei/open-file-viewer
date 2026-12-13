@@ -264,6 +264,17 @@ pdfPlugin({
 `pdfjs-dist/legacy/build/pdf.worker.mjs`。确认只面向现代浏览器时，可以设置
 `compatibilityMode: "modern"`。
 
+当浏览器无法启动 PDF.js Web Worker（例如部分 iOS Safari 或企业定制内核）时，插件会自动改为在主线程解析并重试一次，
+仅在 PDF 损坏或加密时才展示下载提示。如果通过 `pdfjs` 传入了自定义 PDF.js 模块，可提供同版本的 worker 模块用于该重试：
+
+```ts
+pdfPlugin({
+  pdfjs,
+  workerSrc: pdfWorkerSrc,
+  mainThreadWorker: () => import("pdfjs-dist/legacy/build/pdf.worker.mjs")
+});
+```
+
 ### PDF.js WASM 图片解码器
 
 PDF.js 5+ 使用 `pdfjs-dist/wasm/` 中的文件解码 JPEG2000（JPX）、JBIG2 等图片格式。
@@ -519,6 +530,12 @@ officePlugin({
 ```
 
 `maxZoom` 用于自定义 Office 工具栏的最大缩放倍数，默认值仍为 `3`（300%）。
+
+PPTX 默认跳过在 PowerPoint 中设置为“隐藏幻灯片”的页面，与放映效果一致；需要预览全部页面时可开启 `showHiddenSlides`：
+
+```ts
+officePlugin({ pptx: { showHiddenSlides: true } });
+```
 
 视频预览中，MP4、WebM、MOV 等浏览器原生格式不需要额外依赖；HLS 由内置的 `hls.js` 处理；FLV 和 MPEG-TS/M2TS 属于可选增强能力，需要业务项目自行安装 `mpegts.js`。未安装时会展示下载 fallback，避免安装 `@open-file-viewer/core` 时被 `mpegts.js` 的 git 子依赖影响。
 

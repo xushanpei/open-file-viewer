@@ -284,6 +284,11 @@ If an enterprise browser obscures feature or user-agent detection, force the com
 `pdfPlugin({ workerSrc: pdfLegacyWorkerSrc, compatibilityMode: "legacy" })`. Use
 `compatibilityMode: "modern"` only when targeting current browsers exclusively.
 
+When the PDF.js Web Worker cannot start (some iOS Safari and locked-down Chromium builds), the plugin retries
+once with PDF.js on the main thread and only shows the download fallback for corrupted or encrypted files.
+When passing a custom `pdfjs` module, provide the matching worker module for that retry with
+`pdfPlugin({ pdfjs, mainThreadWorker: () => import("pdfjs-dist/legacy/build/pdf.worker.mjs") })`.
+
 PDF.js 5+ loads JPEG2000 (JPX), JBIG2, and related image decoders from
 `pdfjs-dist/wasm/`. Serve that directory from the host application and pass its
 public URL, including the trailing slash. The hosted files must match the
@@ -362,6 +367,9 @@ officePlugin({
 ```
 
 `maxZoom` controls the Office toolbar zoom ceiling and defaults to `3` (300%).
+
+PPTX previews skip slides marked as hidden in PowerPoint, matching slide show behaviour. Set
+`officePlugin({ pptx: { showHiddenSlides: true } })` to render every slide.
 
 ## CAD Customization
 
