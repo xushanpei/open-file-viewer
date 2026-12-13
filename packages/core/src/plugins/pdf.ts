@@ -36,6 +36,12 @@ export interface PdfPluginOptions {
   rangeChunkSize?: number;
   useFetchData?: boolean;
   webFallbackScripts?: PdfWebFallbackScripts;
+  /**
+   * Loads the PDF.js worker module on the main thread. Used as a one-time retry
+   * when the Web Worker cannot start (iOS Safari, locked-down Chromium forks).
+   * Defaults to importing the bundled `pdfjs-dist` worker when `pdfjs` is not provided.
+   */
+  mainThreadWorker?: () => Promise<unknown>;
 }
 
 export interface PdfDocumentPreviewOptions {
@@ -65,6 +71,7 @@ export interface PdfDocumentPreviewOptions {
   rangeChunkSize?: number;
   useFetchData?: boolean;
   webFallbackScripts?: PdfWebFallbackScripts;
+  mainThreadWorker?: () => Promise<unknown>;
   title?: string;
   fallbackTitle?: string;
   encryptedTitle?: string;
@@ -127,8 +134,12 @@ export async function renderPdfDocumentPreview(
   }
 > {
   const useLegacyCompatibility = shouldUseLegacyPdfCompatibility(options.compatibilityMode);
+  // Capture before polyfilling the main thread: the worker realm needs the same
+  // shims when the engine lacks them natively (#179, Chromium 102 forks).
+  const workerNeedsPolyfills = useLegacyCompatibility && engineLacksPdfJsBuiltins();
   if (useLegacyCompatibility) {
     installPromiseWithResolversPolyfill();
+    installArrayBufferTransferPolyfill();
   }
   const pdf = options.pdfjs || (useLegacyCompatibility
     ? await import("pdfjs-dist/legacy/build/pdf.mjs")
@@ -186,12 +197,18 @@ export async function renderPdfDocumentPreview(
 
   let documentTask: ReturnType<PdfJsModule["getDocument"]> | undefined;
   let doc: PdfDocumentProxyLike | undefined;
+  let polyfilledWorker: { worker: Worker; pdfWorker: unknown } | undefined;
+  const disposePolyfilledWorker = () => {
+    destroyPdfResource(polyfilledWorker?.pdfWorker);
+    polyfilledWorker?.worker.terminate();
+    polyfilledWorker = undefined;
+  };
   try {
     const pdfData = options.useFetchData ? await loadPdfData(options.fileUrl) : undefined;
     // Keep this object separate from the call so the package can still be
     // type-checked against PDF.js 4, whose DocumentInitParameters predates
     // `wasmUrl`, while forwarding it to PDF.js 5+ at runtime.
-    const documentOptions = {
+    const documentOptions: Record<string, unknown> = {
       ...(pdfData ? { data: pdfData } : { url: options.fileUrl }),
       cMapUrl: options.cMapUrl ?? `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdf.version}/cmaps/`,
       cMapPacked: options.cMapPacked ?? true,
@@ -203,11 +220,34 @@ export async function renderPdfDocumentPreview(
       disableRange: options.disableRange,
       rangeChunkSize: options.rangeChunkSize
     };
-    documentTask = pdf.getDocument(documentOptions);
-    doc = (await documentTask.promise.catch((error: unknown) => {
-      showDocumentFallback(error);
-      return undefined;
-    })) as PdfDocumentProxyLike | undefined;
+    if (workerNeedsPolyfills) {
+      polyfilledWorker = createPolyfilledPdfWorker(pdf);
+      if (polyfilledWorker) {
+        documentOptions.worker = polyfilledWorker.pdfWorker;
+      }
+    }
+    const openDocument = async () => {
+      documentTask = pdf.getDocument(documentOptions as Parameters<PdfJsModule["getDocument"]>[0]);
+      return (await documentTask.promise) as PdfDocumentProxyLike;
+    };
+    try {
+      doc = await openDocument();
+    } catch (error) {
+      const mainThreadWorker = shouldRetryPdfOnMainThread(error)
+        ? await loadPdfMainThreadWorker(options, useLegacyCompatibility)
+        : undefined;
+      if (!mainThreadWorker) {
+        throw error;
+      }
+      // The Web Worker could not start (iOS Safari / older Chromium forks).
+      // Retry once with PDF.js running on the main thread instead of falling
+      // straight back to the download prompt (#158, #179).
+      destroyPdfResource(documentTask);
+      disposePolyfilledWorker();
+      delete documentOptions.worker;
+      (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = mainThreadWorker;
+      doc = await openDocument();
+    }
   } catch (error) {
     showDocumentFallback(error);
   }
@@ -224,6 +264,7 @@ export async function renderPdfDocumentPreview(
       destroy() {
         options.viewport.classList.remove("ofv-center");
         destroyPdfResource(documentTask);
+        disposePolyfilledWorker();
         if (options.revokeUrlOnDestroy) {
           revokeObjectUrl(options.fileUrl, Boolean(options.isExternal));
         }
@@ -1081,6 +1122,9 @@ function shouldUseLegacyPdfCompatibility(mode: PdfPluginOptions["compatibilityMo
   if (typeof promise.withResolvers !== "function") {
     return true;
   }
+  if (engineLacksPdfJsBuiltins()) {
+    return true;
+  }
 
   if (typeof navigator === "undefined") {
     return false;
@@ -1117,4 +1161,127 @@ function installPromiseWithResolversPolyfill(): void {
       return { promise: pending, resolve, reject };
     }
   });
+}
+
+/**
+ * Engine features PDF.js 4+ calls in both the main thread and the worker.
+ * Chromium < 114 (e.g. Qi-An-Xin 102, 360) lacks `transferToFixedLength`, and
+ * core-js only shims it when structured-clone transfer is detectable (#179).
+ */
+function engineLacksPdfJsBuiltins(): boolean {
+  const promise = Promise as PromiseConstructor & { withResolvers?: unknown };
+  const arrayBufferPrototype = ArrayBuffer.prototype as ArrayBuffer & { transferToFixedLength?: unknown };
+  return typeof promise.withResolvers !== "function" || typeof arrayBufferPrototype.transferToFixedLength !== "function";
+}
+
+function installArrayBufferTransferPolyfill(): void {
+  const prototype = ArrayBuffer.prototype as ArrayBuffer & {
+    transfer?: (length?: number) => ArrayBuffer;
+    transferToFixedLength?: (length?: number) => ArrayBuffer;
+  };
+  const copyBuffer = function (this: ArrayBuffer, length?: number): ArrayBuffer {
+    const byteLength = length === undefined ? this.byteLength : Math.max(0, Math.trunc(Number(length)) || 0);
+    const next = new ArrayBuffer(byteLength);
+    new Uint8Array(next).set(new Uint8Array(this, 0, Math.min(byteLength, this.byteLength)));
+    return next;
+  };
+  for (const name of ["transferToFixedLength", "transfer"] as const) {
+    if (typeof prototype[name] !== "function") {
+      Object.defineProperty(prototype, name, { configurable: true, writable: true, value: copyBuffer });
+    }
+  }
+}
+
+/** Source of the shims injected into the PDF.js worker realm before it loads. */
+const PDF_WORKER_POLYFILL_SOURCE = `
+if (typeof Promise.withResolvers !== "function") {
+  Object.defineProperty(Promise, "withResolvers", { configurable: true, writable: true, value: function () {
+    var resolve, reject;
+    var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+    return { promise: promise, resolve: resolve, reject: reject };
+  } });
+}
+["transferToFixedLength", "transfer"].forEach(function (name) {
+  if (typeof ArrayBuffer.prototype[name] !== "function") {
+    Object.defineProperty(ArrayBuffer.prototype, name, { configurable: true, writable: true, value: function (length) {
+      var size = length === undefined ? this.byteLength : Math.max(0, Math.trunc(Number(length)) || 0);
+      var next = new ArrayBuffer(size);
+      new Uint8Array(next).set(new Uint8Array(this, 0, Math.min(size, this.byteLength)));
+      return next;
+    } });
+  }
+});
+`;
+
+function createPolyfilledPdfWorker(pdf: PdfJsModule): { worker: Worker; pdfWorker: unknown } | undefined {
+  const PdfWorker = (pdf as unknown as { PDFWorker?: new (params: { port: Worker }) => unknown }).PDFWorker;
+  const workerSrc = pdf.GlobalWorkerOptions?.workerSrc;
+  if (
+    typeof PdfWorker !== "function" ||
+    !workerSrc ||
+    typeof Worker === "undefined" ||
+    typeof Blob === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return undefined;
+  }
+  let bootstrapUrl: string | undefined;
+  try {
+    const absoluteWorkerSrc = new URL(workerSrc, document.baseURI).href;
+    const source = `${PDF_WORKER_POLYFILL_SOURCE}\nimport(${JSON.stringify(absoluteWorkerSrc)});\n`;
+    bootstrapUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+    const worker = new Worker(bootstrapUrl, { type: "module" });
+    const pdfWorker = new PdfWorker({ port: worker });
+    return { worker, pdfWorker };
+  } catch (error) {
+    console.warn("Failed to start polyfilled PDF.js worker, using default worker:", error);
+    return undefined;
+  } finally {
+    // The worker has already fetched the bootstrap script synchronously enough
+    // for module loading; revoking later avoids leaking the blob URL.
+    if (bootstrapUrl) {
+      const url = bootstrapUrl;
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
+  }
+}
+
+const PDF_CONTENT_ERROR_NAMES = new Set([
+  "InvalidPDFException",
+  "PasswordException",
+  "MissingPDFException",
+  "UnexpectedResponseException",
+  "ResponseException",
+  "AbortException"
+]);
+
+/** Retry on the main thread only for worker/runtime start-up failures, not broken PDFs. */
+function shouldRetryPdfOnMainThread(error: unknown): boolean {
+  if (typeof window === "undefined" || (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker) {
+    return false;
+  }
+  if (isEncryptedError(error)) {
+    return false;
+  }
+  const name = typeof error === "object" && error !== null && "name" in error ? String((error as { name?: unknown }).name) : "";
+  return !PDF_CONTENT_ERROR_NAMES.has(name);
+}
+
+async function loadPdfMainThreadWorker(
+  options: Pick<PdfDocumentPreviewOptions, "pdfjs" | "mainThreadWorker">,
+  legacy: boolean
+): Promise<unknown> {
+  try {
+    const loader =
+      options.mainThreadWorker ||
+      (options.pdfjs
+        ? undefined
+        : () => (legacy ? import("pdfjs-dist/legacy/build/pdf.worker.mjs") : import("pdfjs-dist/build/pdf.worker.mjs")));
+    const module = (await loader?.()) as { WorkerMessageHandler?: unknown } | undefined;
+    return module?.WorkerMessageHandler ? module : undefined;
+  } catch (error) {
+    console.warn("Failed to load PDF.js main-thread worker:", error);
+    return undefined;
+  }
 }

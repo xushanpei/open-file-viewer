@@ -588,6 +588,129 @@ describe("pdfPlugin", () => {
     }
   });
 
+  it("shims ArrayBuffer transfer and boots a polyfilled worker on Chromium 102 forks (#179)", async () => {
+    // Earlier tests replace the global URL with a plain object; this test needs the real constructor.
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const prototype = ArrayBuffer.prototype as ArrayBuffer & Record<string, unknown>;
+    const descriptors = {
+      transferToFixedLength: Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transferToFixedLength"),
+      transfer: Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer")
+    };
+    Reflect.deleteProperty(prototype, "transferToFixedLength");
+    Reflect.deleteProperty(prototype, "transfer");
+    const urlStatics = URL as unknown as Record<string, unknown>;
+    const originalCreateObjectUrl = urlStatics.createObjectURL;
+    const originalRevokeObjectUrl = urlStatics.revokeObjectURL;
+    urlStatics.createObjectURL = vi.fn(() => "blob:ofv-test");
+    urlStatics.revokeObjectURL = vi.fn();
+    const workers: Array<{ url: string; options?: WorkerOptions; terminate: ReturnType<typeof vi.fn> }> = [];
+    vi.stubGlobal(
+      "Worker",
+      class {
+        terminate = vi.fn();
+        constructor(public url: string, public options?: WorkerOptions) {
+          workers.push(this as never);
+        }
+      }
+    );
+
+    try {
+      const container = createSizedContainer();
+      const pdfjs = createPdfJsMock();
+      pdfjs.PDFWorker = vi.fn(function (this: Record<string, unknown>, params: unknown) {
+        this.params = params;
+        this.destroy = vi.fn();
+      });
+      const viewer = createViewer({
+        container,
+        file: new Blob(["pdf"], { type: "application/pdf" }),
+        fileName: "qianxin.pdf",
+        plugins: [pdfPlugin({ pdfjs })]
+      });
+
+      await waitFor(() => container.querySelectorAll("canvas.ofv-pdf-page").length === 2);
+
+      expect(pdfjs.GlobalWorkerOptions.workerSrc).toContain("/legacy/build/pdf.worker.mjs");
+      expect(typeof prototype.transferToFixedLength).toBe("function");
+      const copied = (new Uint8Array([1, 2, 3]).buffer as ArrayBuffer & {
+        transferToFixedLength(length?: number): ArrayBuffer;
+      }).transferToFixedLength(2);
+      expect(Array.from(new Uint8Array(copied))).toEqual([1, 2]);
+      expect(workers).toHaveLength(1);
+      expect(workers[0].options).toEqual({ type: "module" });
+      expect(pdfjs.PDFWorker).toHaveBeenCalledWith({ port: workers[0] });
+      expect(pdfjs.getDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ worker: pdfjs.PDFWorker.mock.instances[0] })
+      );
+      viewer.destroy();
+    } finally {
+      urlStatics.createObjectURL = originalCreateObjectUrl;
+      urlStatics.revokeObjectURL = originalRevokeObjectUrl;
+      vi.unstubAllGlobals();
+      for (const [name, descriptor] of Object.entries(descriptors)) {
+        if (descriptor) {
+          Object.defineProperty(ArrayBuffer.prototype, name, descriptor);
+        } else {
+          Reflect.deleteProperty(prototype, name);
+        }
+      }
+    }
+  });
+
+  it("retries on the main thread when the PDF.js worker cannot start (#158)", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const container = createSizedContainer();
+    const pdfjs = createPdfJsMock();
+    const defaultOpen = pdfjs.getDocument.getMockImplementation();
+    pdfjs.getDocument.mockImplementationOnce(() => ({
+      promise: Promise.reject(new Error("Setting up fake worker failed: Failed to fetch dynamically imported module")),
+      destroy: vi.fn()
+    }));
+    pdfjs.getDocument.mockImplementation(defaultOpen);
+    const workerModule = { WorkerMessageHandler: {} };
+    const mainThreadWorker = vi.fn(async () => workerModule);
+
+    try {
+      const viewer = createViewer({
+        container,
+        file: new Blob(["pdf"], { type: "application/pdf" }),
+        fileName: "ios-safari.pdf",
+        plugins: [pdfPlugin({ pdfjs, mainThreadWorker })]
+      });
+
+      await waitFor(() => container.querySelectorAll("canvas.ofv-pdf-page").length === 2);
+
+      expect(mainThreadWorker).toHaveBeenCalledTimes(1);
+      expect(pdfjs.getDocument).toHaveBeenCalledTimes(2);
+      expect((globalThis as { pdfjsWorker?: unknown }).pdfjsWorker).toBe(workerModule);
+      expect(container.querySelector(".ofv-fallback")).toBeNull();
+      viewer.destroy();
+    } finally {
+      delete (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker;
+    }
+  });
+
+  it("does not retry on the main thread for corrupted PDFs", async () => {
+    const container = createSizedContainer();
+    const pdfjs = createPdfJsMock();
+    const invalid = Object.assign(new Error("Invalid PDF structure."), { name: "InvalidPDFException" });
+    pdfjs.getDocument.mockImplementation(() => ({ promise: Promise.reject(invalid), destroy: vi.fn() }));
+    const mainThreadWorker = vi.fn(async () => ({ WorkerMessageHandler: {} }));
+
+    const viewer = createViewer({
+      container,
+      file: new Blob(["broken"], { type: "application/pdf" }),
+      fileName: "broken.pdf",
+      plugins: [pdfPlugin({ pdfjs, mainThreadWorker })]
+    });
+
+    await waitFor(() => Boolean(container.querySelector(".ofv-fallback")));
+    expect(mainThreadWorker).not.toHaveBeenCalled();
+    expect(pdfjs.getDocument).toHaveBeenCalledTimes(1);
+    viewer.destroy();
+  });
+
   it("selects a separately bundled legacy worker in mobile WebKit engines", async () => {
     vi.stubGlobal("IntersectionObserver", undefined);
     const promiseConstructor = Promise as PromiseConstructor & { withResolvers?: unknown };
