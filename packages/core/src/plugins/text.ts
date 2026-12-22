@@ -1,5 +1,6 @@
 /// <reference path="../shims-text.d.ts" />
 import { hasExplicitMimeType, isTextLike } from "../detect";
+import { drawingExtensions } from "./drawing";
 import { formatPreviewMessage } from "../messages";
 import type { PreviewCommand, PreviewContext, PreviewInstance, PreviewMessages, PreviewPlugin } from "../types";
 import { createLrcPreviewViews, parseLrc } from "./lrc";
@@ -177,7 +178,9 @@ export function textPlugin(): PreviewPlugin {
   return {
     name: "text",
     match(file) {
-      return isTextLike(file);
+      // .tldraw / .drawio / .excalidraw 等绘图文档本质是 JSON，但扩展名归 drawingPlugin() 所有，
+      // 不能让 textPlugin() 凭 application/json 之类的 MIME 抢先匹配。
+      return isTextLike(file) && !drawingExtensions.has(file.extension);
     },
     async render(ctx) {
       const ext = ctx.file.extension.toLowerCase();

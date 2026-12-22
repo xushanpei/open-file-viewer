@@ -2,7 +2,7 @@ import pako from "pako";
 import type { PreviewCommand, PreviewContext, PreviewPlugin } from "../types";
 import { createPanel, createSection, readTextFile, resolveFormat } from "./utils";
 
-const drawingExtensions = new Set(["drawio", "dio", "excalidraw", "tldraw"]);
+export const drawingExtensions = new Set(["drawio", "dio", "excalidraw", "tldraw"]);
 const drawingMimeFormatMap: Record<string, string> = {
   "application/vnd.jgraph.mxfile": "drawio",
   "application/vnd.excalidraw+json": "excalidraw",

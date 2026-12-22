@@ -383,6 +383,31 @@ describe("format support matrix", () => {
     await expect(matches(videoPlugin(), file("movie.mp4", ""))).resolves.toBe(true);
   });
 
+  it("keeps JSON-based drawing documents out of the text plugin", async () => {
+    await expect(matches(textPlugin(), file("board.tldraw", "application/json"))).resolves.toBe(false);
+    await expect(matches(drawingPlugin(), file("board.tldraw", "application/json"))).resolves.toBe(true);
+    await expect(matches(textPlugin(), file("scene.json", "application/json"))).resolves.toBe(true);
+  });
+
+  it("renders .tldraw files with the drawing plugin even when textPlugin() is registered first", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const viewer = createViewer({
+      container,
+      file: new Blob(['{"typeName":"document","records":[]}']),
+      fileName: "board.tldraw",
+      plugins: [textPlugin(), drawingPlugin()].map(markerPlugin)
+    });
+
+    await waitFor(() => Boolean(container.querySelector("[data-plugin]")));
+
+    expect(container.querySelector("[data-plugin]")?.getAttribute("data-plugin")).toBe("drawing");
+
+    viewer.destroy();
+    container.remove();
+  });
+
   it("lets model MIME types recover generic binary filenames without stealing text-like files", async () => {
     await expect(matches(model3dPlugin(), file("upload.bin", "model/gltf-binary"))).resolves.toBe(true);
     await expect(matches(model3dPlugin(), file("scene.json", "model/gltf+json"))).resolves.toBe(false);
