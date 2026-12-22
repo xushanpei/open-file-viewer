@@ -42,6 +42,7 @@ Open File Viewer 是一个面向现代 Web 产品的文件预览 SDK。它把 PD
 [![Vue](https://img.shields.io/npm/v/@open-file-viewer/vue?label=vue&color=41b883)](https://www.npmjs.com/package/@open-file-viewer/vue)
 [![Svelte](https://img.shields.io/npm/v/@open-file-viewer/svelte?label=svelte&color=ff3e00)](https://www.npmjs.com/package/@open-file-viewer/svelte)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-111827?style=flat)](https://linux.do)
 
 ## 为什么选择它
 
@@ -1005,12 +1006,14 @@ pnpm pack:check
 Open File Viewer 会持续完善更多格式预览、框架接入和真实业务场景。开源项目不容易，如果它帮你节省了开发时间，欢迎给项目点一个免费的 Star，这对项目后续迭代非常重要。
 
 - 反馈问题：欢迎通过 GitHub Issue 反馈文件样例、排版问题、容器适配问题和新的格式诉求。
+- 社区认可：感谢 [LINUX DO](https://linux.do) 社区对开源项目的支持与反馈。
 
 ## 链接
 
 - 官网：https://open-file-viewer-workspace.void.app
 - 关于我们：https://open-file-viewer-workspace.void.app/about.html
 - GitHub：https://github.com/xushanpei/open-file-viewer
+- LINUX DO：https://linux.do
 - NPM Core：https://www.npmjs.com/package/@open-file-viewer/core
 - NPM React：https://www.npmjs.com/package/@open-file-viewer/react
 - NPM Vue：https://www.npmjs.com/package/@open-file-viewer/vue

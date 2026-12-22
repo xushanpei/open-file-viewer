@@ -42,6 +42,7 @@ Open File Viewer is a file preview SDK for modern web applications. It brings PD
 [![Vue](https://img.shields.io/npm/v/@open-file-viewer/vue?label=vue&color=41b883)](https://www.npmjs.com/package/@open-file-viewer/vue)
 [![Svelte](https://img.shields.io/npm/v/@open-file-viewer/svelte?label=svelte&color=ff3e00)](https://www.npmjs.com/package/@open-file-viewer/svelte)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-111827?style=flat)](https://linux.do)
 
 ## Why Choose It
 
@@ -889,12 +890,14 @@ The 2.0 and 3.0 entries are directions, not dates or commitments to a major-vers
 Open File Viewer will continue improving format preview, framework integration, and real business scenarios. Open source is not easy. If it saves you development time, a free GitHub star is a meaningful way to support future iteration.
 
 - Feedback: use GitHub Issues to share file samples, layout problems, container adaptation issues, and new format requests.
+- Community Recognition: thanks to the [LINUX DO](https://linux.do) community for open-source support and feedback.
 
 ## Links
 
 - Website: https://open-file-viewer-workspace.void.app
 - About: https://open-file-viewer-workspace.void.app/about.html
 - GitHub: https://github.com/xushanpei/open-file-viewer
+- LINUX DO: https://linux.do
 - NPM Core: https://www.npmjs.com/package/@open-file-viewer/core
 - NPM React: https://www.npmjs.com/package/@open-file-viewer/react
 - NPM Vue: https://www.npmjs.com/package/@open-file-viewer/vue
