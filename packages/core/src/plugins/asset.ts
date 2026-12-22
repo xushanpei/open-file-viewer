@@ -3122,7 +3122,8 @@ function hideSuccessfulPdfCompatibleAiDiagnostics(wrapper: HTMLElement): void {
 
 function parsePostScript(bytes: Uint8Array): PostScriptPreview {
   const pdfOffset = findPdfHeaderOffset(bytes);
-  const head = new TextDecoder("latin1").decode(bytes.slice(pdfOffset >= 0 ? pdfOffset : 0, Math.min(bytes.length, (pdfOffset >= 0 ? pdfOffset : 0) + 8192)));
+  const headOffset = resolvePostScriptHeadOffset(bytes, pdfOffset);
+  const head = new TextDecoder("latin1").decode(bytes.slice(headOffset, Math.min(bytes.length, headOffset + 8192)));
   const firstLine = head.split(/\r?\n/, 1)[0] || "";
   const isPdfCompatible = firstLine.startsWith("%PDF-");
   const isPostScript = firstLine.startsWith("%!");
@@ -3153,6 +3154,52 @@ function findPdfHeaderOffset(bytes: Uint8Array): number {
     }
   }
   return -1;
+}
+
+/**
+ * 定位 PostScript 文档头（`%!` / `%PDF-`）的真实偏移：
+ * 1. DOS EPS 二进制封装（魔数 C5 D0 D3 C6 + 小端 psOffset/psLength）取 psOffset；
+ * 2. 其余沿用原有行为：字节流里能找到 `%PDF-` 就按 PDF-compatible 处理；
+ * 3. 再跳过 UTF-8 BOM 与最多 4KB 的前导空白/空行后确认 `%!`。
+ * 找不到合法文档头时返回 0，交给首行判断报原错误。
+ */
+function resolvePostScriptHeadOffset(bytes: Uint8Array, pdfOffset: number): number {
+  const dosEpsOffset = findDosEpsPostScriptOffset(bytes);
+  if (dosEpsOffset >= 0) {
+    return dosEpsOffset;
+  }
+  if (pdfOffset >= 0) {
+    return pdfOffset;
+  }
+  return findPostScriptHeaderOffset(bytes);
+}
+
+function findDosEpsPostScriptOffset(bytes: Uint8Array): number {
+  if (bytes.length < 12 || bytes[0] !== 0xc5 || bytes[1] !== 0xd0 || bytes[2] !== 0xd3 || bytes[3] !== 0xc6) {
+    return -1;
+  }
+  const offset = readUint32Le(bytes, 4);
+  if (offset < 4 || offset + 2 > bytes.length) {
+    return -1;
+  }
+  return bytes[offset] === 0x25 && bytes[offset + 1] === 0x21 ? offset : -1;
+}
+
+function findPostScriptHeaderOffset(bytes: Uint8Array): number {
+  let index = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  const limit = Math.min(bytes.length, index + 4096);
+  while (index < limit && isAsciiWhitespace(bytes[index])) {
+    index += 1;
+  }
+  return bytes[index] === 0x25 && bytes[index + 1] === 0x21 ? index : 0;
+}
+
+function isAsciiWhitespace(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d || byte === 0x0c;
+}
+
+function readUint32Le(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
 }
 
 function dscValue(text: string, key: string): string | undefined {
