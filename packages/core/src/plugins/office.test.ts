@@ -3628,6 +3628,125 @@ describe("officePlugin", () => {
     );
   });
 
+  it("skips PPTX layout correction when appended nodes add no new slide or canvas", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const deck = openPptx.getMockImplementation();
+    // 每个 shape 都带 svg path，使「跑一轮校正」的代价可观测
+    openPptx.mockImplementationOnce(async (data: unknown, host: HTMLElement, options?: unknown) => {
+      const view = await deck!(data, host, options);
+      const page = host.querySelector<HTMLElement>(".pptx-rendered")!;
+      for (let index = 0; index < 30; index += 1) {
+        const shape = document.createElement("div");
+        shape.style.position = "absolute";
+        shape.style.left = `${100 + index}px`;
+        shape.style.top = `${100 + index}px`;
+        shape.style.width = "20px";
+        shape.style.height = "20px";
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("fill", "none");
+        svg.append(path);
+        shape.append(svg);
+        page.append(shape);
+      }
+      return view;
+    });
+
+    createViewer({
+      container,
+      file: await createPptxVisualCorrectionFixture(),
+      fileName: "no-new-canvas.pptx",
+      plugins: [officePlugin()]
+    });
+
+    await waitFor(() => Boolean(container.querySelector('[data-ofv-pptx-shape-fill="#2E5FFA"]')));
+
+    const nativeQuerySelector = Element.prototype.querySelector;
+    let svgPathQueries = 0;
+    const spy = vi
+      .spyOn(Element.prototype, "querySelector")
+      .mockImplementation(function (this: Element, selector: string) {
+        if (selector === "svg path") svgPathQueries += 1;
+        return nativeQuerySelector.call(this, selector);
+      } as typeof Element.prototype.querySelector);
+
+    try {
+      // 在页面已就绪后再追加 20 个非画布节点：每次都是一个 childList 记录
+      const page = container.querySelector<HTMLElement>(".pptx-rendered")!;
+      for (let index = 0; index < 20; index += 1) {
+        const decoration = document.createElement("div");
+        decoration.className = `pptx-decoration-${index}`;
+        page.append(decoration);
+        // 让每个追加落在独立的记录批次里
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 这些追加既没新增幻灯片也没新增画布，逐记录校正会让计数随追加次数线性增长
+    expect(svgPathQueries).toBeLessThan(5);
+  });
+
+  it("matches PPTX shapes by geometry before running the subtree predicate", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const deck = openPptx.getMockImplementation();
+    const noiseCount = 40;
+    openPptx.mockImplementationOnce(async (data: unknown, host: HTMLElement, options?: unknown) => {
+      const view = await deck!(data, host, options);
+      const page = host.querySelector<HTMLElement>(".pptx-rendered")!;
+      // 命中区域之外堆一批同样带 <svg path> 的绝对定位节点，制造候选膨胀
+      for (let index = 0; index < noiseCount; index += 1) {
+        const noise = document.createElement("div");
+        noise.style.position = "absolute";
+        noise.style.left = `${600 + index * 4}px`;
+        noise.style.top = `${600 + index * 4}px`;
+        noise.style.width = "8px";
+        noise.style.height = "8px";
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("fill", "none");
+        svg.append(path);
+        noise.append(svg);
+        page.append(noise);
+      }
+      void view;
+      return view;
+    });
+
+    const nativeQuerySelector = Element.prototype.querySelector;
+    let svgPathQueries = 0;
+    const spy = vi
+      .spyOn(Element.prototype, "querySelector")
+      .mockImplementation(function (this: Element, selector: string) {
+        if (selector === "svg path") svgPathQueries += 1;
+        return nativeQuerySelector.call(this, selector);
+      } as typeof Element.prototype.querySelector);
+
+    try {
+      createViewer({
+        container,
+        file: await createPptxVisualCorrectionFixture(),
+        fileName: "geometry-first.pptx",
+        plugins: [officePlugin()]
+      });
+
+      await waitFor(() => Boolean(container.querySelector('[data-ofv-pptx-shape-fill="#2E5FFA"]')));
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(container.querySelector(".pptx-issue-fill-shape path")?.getAttribute("fill")).toBe("#2E5FFA");
+    // 几何先求值时谓词只落在几何命中的少数候选上；若谓词仍在 geometry 之前，
+    // 这 %noiseCount 个噪声节点会各被查询一次，计数会超过它。
+    expect(svgPathQueries).toBeLessThan(noiseCount);
+  });
+
   it("restores explicit PPTX shape fills and auto-numbering lost by the renderer", async () => {
     const container = document.createElement("div");
     document.body.append(container);
