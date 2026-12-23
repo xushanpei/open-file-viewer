@@ -6812,7 +6812,7 @@ async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise
         scrollAnchor = capturePageScrollAnchor(scroller, pages());
       },
       onRenderComplete() {
-        normalizePptxLayout(
+        runPptxLayoutNormalizationOnRenderComplete(
           container,
           placeholderFontCorrections,
           autofitLineHeightCorrections,
@@ -7142,25 +7142,158 @@ function normalizePptxLayout(
   imageClipCorrections: PptxImageClipCorrection[],
   transparentChartCorrections: PptxTransparentChartCorrection[]
 ): void {
-  const slideCanvases = findPptxSlideCanvases(container);
+  const index = createPptxLayoutIndex(container);
+  const slideCanvases = index.canvases;
   for (const slide of slideCanvases) {
     if (!hasInlineBackground(slide)) {
       slide.style.backgroundColor = "#FFFFFF";
     }
   }
-  normalizePptxPlaceholderFonts(container, placeholderFontCorrections);
-  normalizePptxAutofitLineHeights(container, autofitLineHeightCorrections);
-  normalizePptxShapeFills(container, shapeFillCorrections);
-  normalizePptxAutoNumbering(container, autoNumberingCorrections);
-  normalizePptxAutofitWrapping(container, autofitWrapCorrections);
-  normalizePptxTextAlignment(container, textAlignmentCorrections);
-  normalizePptxImageClips(container, imageClipCorrections);
-  normalizePptxTransparentCharts(container, transparentChartCorrections);
-  normalizePptxSlideNumbers(container);
-  normalizePptxCircleCalloutText(container);
-  normalizePptxDiagramCycleText(container);
-  normalizePptxMirroredText(container);
+  normalizePptxPlaceholderFonts(container, placeholderFontCorrections, index);
+  normalizePptxAutofitLineHeights(container, autofitLineHeightCorrections, index);
+  normalizePptxShapeFills(container, shapeFillCorrections, index);
+  normalizePptxAutoNumbering(container, autoNumberingCorrections, index);
+  normalizePptxAutofitWrapping(container, autofitWrapCorrections, index);
+  normalizePptxTextAlignment(container, textAlignmentCorrections, index);
+  normalizePptxImageClips(container, imageClipCorrections, index);
+  normalizePptxTransparentCharts(container, transparentChartCorrections, index);
+  normalizePptxSlideNumbers(container, index);
+  normalizePptxCircleCalloutText(container, index);
+  normalizePptxDiagramCycleText(container, index);
+  normalizePptxMirroredText(container, index);
 }
+
+/**
+ * 一次校正中反复被查询的 DOM 结构快照。
+ *
+ * 12 个校正函数、每条 correction 都要重新找 wrapper、重建该页的绝对定位候选集，
+ * 这在 50 页级文档上是千万次 `querySelector`。这里按轮次建一次索引，供所有校正共享。
+ * 索引只在单轮内有效：渲染器会继续追加幻灯片，跨轮复用会拿到过期节点。
+ */
+type PptxLayoutIndex = {
+  /** 全部幻灯片画布，用于补白背景 */
+  canvases: HTMLElement[];
+  /** slideIndex → 该页 wrapper */
+  wrappers: Map<number, HTMLElement>;
+  wrapperList: HTMLElement[];
+  /** wrapper → 该页画布列表 */
+  canvasesByWrapper: Map<HTMLElement, HTMLElement[]>;
+  /** 画布 → 其下绝对定位节点及其几何（一次解析，供所有校正复用） */
+  absoluteByCanvas: Map<HTMLElement, PptxAbsoluteElement[]>;
+  /** wrapper → 该页全部 div */
+  allDivsByWrapper: Map<HTMLElement, HTMLElement[]>;
+};
+
+type PptxAbsoluteElement = {
+  element: HTMLElement;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+function createPptxLayoutIndex(container: HTMLElement): PptxLayoutIndex {
+  const wrapperList = Array.from(container.querySelectorAll<HTMLElement>("div[data-slide-index]"));
+  const wrappers = new Map<number, HTMLElement>();
+  const canvasesByWrapper = new Map<HTMLElement, HTMLElement[]>();
+  const absoluteByCanvas = new Map<HTMLElement, PptxAbsoluteElement[]>();
+  const allDivsByWrapper = new Map<HTMLElement, HTMLElement[]>();
+  const canvases: HTMLElement[] = [];
+
+  for (const wrapper of wrapperList) {
+    const slideIndex = Number(wrapper.dataset.slideIndex);
+    if (Number.isInteger(slideIndex) && slideIndex >= 0 && !wrappers.has(slideIndex)) {
+      wrappers.set(slideIndex, wrapper);
+    }
+    const divs = Array.from(wrapper.querySelectorAll<HTMLElement>("div"));
+    allDivsByWrapper.set(wrapper, divs);
+
+    const wrapperCanvases = divs.filter(isPptxSlideCanvas);
+    canvasesByWrapper.set(wrapper, wrapperCanvases);
+    for (const canvas of wrapperCanvases) {
+      canvases.push(canvas);
+      absoluteByCanvas.set(canvas, collectPptxAbsoluteElements(canvas));
+    }
+  }
+
+  // 没有 data-slide-index 包裹层时（其它 office 格式的渲染结果），退回全容器扫描
+  if (canvases.length === 0) {
+    for (const canvas of Array.from(container.querySelectorAll<HTMLElement>("div")).filter(isPptxSlideCanvas)) {
+      canvases.push(canvas);
+      absoluteByCanvas.set(canvas, collectPptxAbsoluteElements(canvas));
+    }
+  }
+
+  return { canvases, wrappers, wrapperList, canvasesByWrapper, absoluteByCanvas, allDivsByWrapper };
+}
+
+function collectPptxAbsoluteElements(root: HTMLElement): PptxAbsoluteElement[] {
+  const collected: PptxAbsoluteElement[] = [];
+  for (const element of Array.from(root.querySelectorAll<HTMLElement>("div"))) {
+    if (element.style.position !== "absolute") {
+      continue;
+    }
+    collected.push({
+      element,
+      left: parseCssPixelValue(element.style.left),
+      top: parseCssPixelValue(element.style.top),
+      width: parseCssPixelValue(element.style.width),
+      height: parseCssPixelValue(element.style.height)
+    });
+  }
+  return collected;
+}
+
+/**
+ * 取容器下全部 div，优先复用索引里按 wrapper 缓存的列表。
+ *
+ * 若干校正函数只按文本特征遍历（镜面文字、圆形标注、循环图），不需要重新查 DOM。
+ */
+function collectPptxIndexedDivs(container: HTMLElement, index?: PptxLayoutIndex): HTMLElement[] {
+  if (!index) {
+    return Array.from(container.querySelectorAll<HTMLElement>("div"));
+  }
+  if (index.wrapperList.length === 0) {
+    return Array.from(container.querySelectorAll<HTMLElement>("div"));
+  }
+  const collected: HTMLElement[] = [];
+  for (const divs of index.allDivsByWrapper.values()) {
+    collected.push(...divs);
+  }
+  return collected;
+}
+
+/** wrapper 定位优先走索引，索引里没有才回落到选择器 */
+function findPptxSlideWrapper(
+  container: HTMLElement,
+  slideIndex: number | undefined,
+  index?: PptxLayoutIndex
+): HTMLElement | undefined {
+  if (index && typeof slideIndex === "number") {
+    const indexed = index.wrappers.get(slideIndex);
+    if (indexed) {
+      return indexed;
+    }
+  }
+  if (typeof slideIndex !== "number") {
+    return undefined;
+  }
+  return container.querySelector<HTMLElement>(`div[data-slide-index="${slideIndex}"]`) ?? undefined;
+}
+
+/**
+ * 合并同一容器上的重复校正请求。
+ *
+ * 渲染器渐进追加幻灯片会持续产生 `childList` 记录，原实现每条记录都直接跑一遍全量校正。
+ * 这里把一轮事件合并到下一个动画帧，且只对「新增了节点」的记录触发；
+ * 定时兜底也走同一入口，最后保留一次无条件结算，覆盖图片/字体加载后几何才稳定的情况。
+ */
+type PptxNormalizationScheduler = {
+  schedule: () => void;
+  dispose: () => void;
+};
+
+const pptxNormalizationSchedulers = new WeakMap<HTMLElement, PptxNormalizationScheduler>();
 
 function schedulePptxLayoutNormalization(
   container: HTMLElement,
@@ -7173,6 +7306,122 @@ function schedulePptxLayoutNormalization(
   imageClipCorrections: PptxImageClipCorrection[],
   transparentChartCorrections: PptxTransparentChartCorrection[]
 ): void {
+  // 同一容器重复挂载时先拆掉旧的观察器与定时器，避免两套调度叠加
+  pptxNormalizationSchedulers.get(container)?.dispose();
+
+  const run = () =>
+    normalizePptxLayout(
+      container,
+      placeholderFontCorrections,
+      autofitLineHeightCorrections,
+      shapeFillCorrections,
+      autoNumberingCorrections,
+      autofitWrapCorrections,
+      textAlignmentCorrections,
+      imageClipCorrections,
+      transparentChartCorrections
+    );
+
+  run();
+
+  let dirty = false;
+  let frame: number | undefined;
+  let disposed = false;
+  let observer: MutationObserver | undefined;
+  const timers: number[] = [];
+
+  const flush = () => {
+    frame = undefined;
+    if (disposed || !container.isConnected || !dirty) {
+      return;
+    }
+    dirty = false;
+    run();
+    // 校正自身会改写文本、插入裁剪定义，这些记录不该再触发一轮
+    observer?.takeRecords();
+  };
+
+  const schedule = () => {
+    if (disposed || frame !== undefined) {
+      return;
+    }
+    frame = window.requestAnimationFrame(flush);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    observer?.disconnect();
+    observer = undefined;
+    if (frame !== undefined) {
+      window.cancelAnimationFrame(frame);
+      frame = undefined;
+    }
+    for (const timer of timers) {
+      window.clearTimeout(timer);
+    }
+    timers.length = 0;
+  };
+
+  if (typeof MutationObserver !== "undefined") {
+    observer = new MutationObserver((records) => {
+      // 只有「新增了幻灯片包裹层或画布」才需要重跑几何校正：
+      // 文本改写、属性写入、装饰节点追加都不改变 shape 的几何匹配结果。
+      const added = records.flatMap((record) => Array.from(record.addedNodes));
+      if (!added.some(addsPptxSlideStructure)) {
+        return;
+      }
+      dirty = true;
+      schedule();
+    });
+    observer.observe(container, { childList: true, subtree: true });
+  }
+
+  for (const delay of [0, 100, 500, 1500]) {
+    timers.push(
+      window.setTimeout(() => {
+        dirty = true;
+        schedule();
+      }, delay)
+    );
+  }
+  // 最后一轮无条件结算：图片与字体加载会改变几何，但不一定产生 childList
+  timers.push(
+    window.setTimeout(() => {
+      if (disposed || !container.isConnected) {
+        return;
+      }
+      run();
+      observer?.takeRecords();
+    }, 3000)
+  );
+
+  pptxNormalizationSchedulers.set(container, { schedule, dispose });
+
+  timers.push(window.setTimeout(dispose, 5000));
+}
+
+/**
+ * 让渲染完成的校正与 `schedulePptxLayoutNormalization` 共用同一份节流状态。
+ *
+ * 渲染器的 `rendercomplete` 每次重渲染都会触发，直接跑全量校正等于又加了一条触发路径。
+ * 若该容器已有调度器，就复用它的节流；否则按一次独立校正处理。
+ */
+function runPptxLayoutNormalizationOnRenderComplete(
+  container: HTMLElement,
+  placeholderFontCorrections: PptxPlaceholderFontCorrection[],
+  autofitLineHeightCorrections: PptxAutofitLineHeightCorrection[],
+  shapeFillCorrections: PptxShapeFillCorrection[],
+  autoNumberingCorrections: PptxAutoNumberingCorrection[],
+  autofitWrapCorrections: PptxAutofitWrapCorrection[],
+  textAlignmentCorrections: PptxTextAlignmentCorrection[],
+  imageClipCorrections: PptxImageClipCorrection[],
+  transparentChartCorrections: PptxTransparentChartCorrection[]
+): void {
+  const scheduler = pptxNormalizationSchedulers.get(container);
+  if (scheduler) {
+    scheduler.schedule();
+    return;
+  }
   normalizePptxLayout(
     container,
     placeholderFontCorrections,
@@ -7184,51 +7433,36 @@ function schedulePptxLayoutNormalization(
     imageClipCorrections,
     transparentChartCorrections
   );
-  let observer: MutationObserver | undefined;
-  if (typeof MutationObserver !== "undefined") {
-    observer = new MutationObserver(() =>
-      normalizePptxLayout(
-        container,
-        placeholderFontCorrections,
-        autofitLineHeightCorrections,
-        shapeFillCorrections,
-        autoNumberingCorrections,
-        autofitWrapCorrections,
-        textAlignmentCorrections,
-        imageClipCorrections,
-        transparentChartCorrections
-      )
-    );
-    observer.observe(container, { childList: true, subtree: true });
+}
+
+/**
+ * 判断新增节点是否可能引入新的校正目标。
+ *
+ * 渲染器追加幻灯片时落地的就是「幻灯片包裹层」或「画布」本身，
+ * 装饰节点、文本、图标都不满足其中之一，跳过它们的重扫。
+ */
+function addsPptxSlideStructure(node: Node): boolean {
+  if (!(node instanceof HTMLElement)) {
+    return false;
   }
-  for (const delay of [0, 100, 500, 1500, 3000]) {
-    window.setTimeout(() => {
-      if (container.isConnected) {
-        normalizePptxLayout(
-          container,
-          placeholderFontCorrections,
-          autofitLineHeightCorrections,
-          shapeFillCorrections,
-          autoNumberingCorrections,
-          autofitWrapCorrections,
-          textAlignmentCorrections,
-          imageClipCorrections,
-          transparentChartCorrections
-        );
-      }
-    }, delay);
-  }
-  window.setTimeout(() => observer?.disconnect(), 5000);
+  return node.dataset.slideIndex !== undefined || isPptxSlideCanvas(node);
 }
 
 let pptxClipPathSequence = 0;
 
-function normalizePptxImageClips(container: HTMLElement, corrections: PptxImageClipCorrection[]): void {
+function normalizePptxImageClips(
+  container: HTMLElement,
+  corrections: PptxImageClipCorrection[],
+  index?: PptxLayoutIndex
+): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     const match = wrapper
-      ? findPptxGeometryElement(wrapper, correction, (element) =>
-          Array.from(element.children).some((child) => child instanceof HTMLImageElement)
+      ? findPptxGeometryElement(
+          wrapper,
+          correction,
+          (element) => Array.from(element.children).some((child) => child instanceof HTMLImageElement),
+          index
         )
       : undefined;
     if (!match || match.dataset.ofvPptxImageClip === "true") {
@@ -7261,12 +7495,18 @@ function normalizePptxImageClips(container: HTMLElement, corrections: PptxImageC
 
 function normalizePptxTransparentCharts(
   container: HTMLElement,
-  corrections: PptxTransparentChartCorrection[]
+  corrections: PptxTransparentChartCorrection[],
+  index?: PptxLayoutIndex
 ): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     const match = wrapper
-      ? findPptxGeometryElement(wrapper, correction, (element) => Boolean(element.querySelector("[_echarts_instance_]")))
+      ? findPptxGeometryElement(
+          wrapper,
+          correction,
+          (element) => Boolean(element.querySelector("[_echarts_instance_]")),
+          index
+        )
       : undefined;
     if (!match) {
       continue;
@@ -7281,13 +7521,22 @@ function normalizePptxTransparentCharts(
   }
 }
 
-function normalizePptxShapeFills(container: HTMLElement, corrections: PptxShapeFillCorrection[]): void {
+function normalizePptxShapeFills(
+  container: HTMLElement,
+  corrections: PptxShapeFillCorrection[],
+  index?: PptxLayoutIndex
+): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     if (!wrapper) {
       continue;
     }
-    const match = findPptxGeometryElement(wrapper, correction, (element) => Boolean(element.querySelector("svg path")));
+    const match = findPptxGeometryElement(
+      wrapper,
+      correction,
+      (element) => Boolean(element.querySelector("svg path")),
+      index
+    );
     if (!match) {
       continue;
     }
@@ -7305,10 +7554,14 @@ function normalizePptxShapeFills(container: HTMLElement, corrections: PptxShapeF
   }
 }
 
-function normalizePptxAutoNumbering(container: HTMLElement, corrections: PptxAutoNumberingCorrection[]): void {
+function normalizePptxAutoNumbering(
+  container: HTMLElement,
+  corrections: PptxAutoNumberingCorrection[],
+  index?: PptxLayoutIndex
+): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
-    const match = wrapper ? findPptxShapeElement(wrapper, correction) : undefined;
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
+    const match = wrapper ? findPptxShapeElement(wrapper, correction, index) : undefined;
     if (!match) {
       continue;
     }
@@ -7342,13 +7595,18 @@ function normalizePptxAutoNumbering(container: HTMLElement, corrections: PptxAut
   }
 }
 
-function normalizePptxAutofitWrapping(container: HTMLElement, corrections: PptxAutofitWrapCorrection[]): void {
+function normalizePptxAutofitWrapping(
+  container: HTMLElement,
+  corrections: PptxAutofitWrapCorrection[],
+  index?: PptxLayoutIndex
+): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     if (!wrapper) {
       continue;
     }
-    const paragraphs = Array.from(wrapper.querySelectorAll<HTMLElement>("div")).filter((element) => {
+    const divs = index?.allDivsByWrapper.get(wrapper) ?? Array.from(wrapper.querySelectorAll<HTMLElement>("div"));
+    const paragraphs = divs.filter((element) => {
       const children = Array.from(element.children);
       return (
         children.length > 0 &&
@@ -7366,18 +7624,23 @@ function normalizePptxAutofitWrapping(container: HTMLElement, corrections: PptxA
   }
 }
 
-function normalizePptxTextAlignment(container: HTMLElement, corrections: PptxTextAlignmentCorrection[]): void {
+function normalizePptxTextAlignment(
+  container: HTMLElement,
+  corrections: PptxTextAlignmentCorrection[],
+  index?: PptxLayoutIndex
+): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     if (!wrapper) {
       continue;
     }
+    const divs = index?.allDivsByWrapper.get(wrapper) ?? Array.from(wrapper.querySelectorAll<HTMLElement>("div"));
     const shapeText = correction.paragraphs.map((paragraph) => paragraph.text).join("");
-    const shape = Array.from(wrapper.querySelectorAll<HTMLElement>("div")).find(
+    const shape = divs.find(
       (element) =>
         element.style.position === "absolute" &&
         normalizePptxParagraphText(element.textContent || "") === shapeText &&
-        element.querySelector("span")
+        Boolean(element.querySelector("span"))
     );
     const paragraphElements = Array.from((shape || wrapper).querySelectorAll<HTMLElement>("div")).filter((element) => {
       const children = Array.from(element.children);
@@ -7401,8 +7664,8 @@ function normalizePptxTextAlignment(container: HTMLElement, corrections: PptxTex
   }
 }
 
-function normalizePptxSlideNumbers(container: HTMLElement): void {
-  const wrappers = Array.from(container.querySelectorAll<HTMLElement>("div[data-slide-index]"));
+function normalizePptxSlideNumbers(container: HTMLElement, index?: PptxLayoutIndex): void {
+  const wrappers = index?.wrapperList ?? Array.from(container.querySelectorAll<HTMLElement>("div[data-slide-index]"));
   for (const [position, wrapper] of wrappers.entries()) {
     const parsedIndex = Number(wrapper.dataset.slideIndex);
     const slideNumber = (Number.isInteger(parsedIndex) && parsedIndex >= 0 ? parsedIndex : position) + 1;
@@ -7416,8 +7679,8 @@ function normalizePptxSlideNumbers(container: HTMLElement): void {
   }
 }
 
-function normalizePptxCircleCalloutText(container: HTMLElement): void {
-  for (const element of Array.from(container.querySelectorAll<HTMLElement>("div"))) {
+function normalizePptxCircleCalloutText(container: HTMLElement, index?: PptxLayoutIndex): void {
+  for (const element of collectPptxIndexedDivs(container, index)) {
     if (!isPptxCircleCalloutBox(element)) {
       continue;
     }
@@ -7463,8 +7726,8 @@ function splitPptxCircleCalloutText(text: string): string {
   return text;
 }
 
-function normalizePptxDiagramCycleText(container: HTMLElement): void {
-  const candidates = Array.from(container.querySelectorAll<HTMLElement>("div")).filter(isPptxDiagramCycleTextBox);
+function normalizePptxDiagramCycleText(container: HTMLElement, index?: PptxLayoutIndex): void {
+  const candidates = collectPptxIndexedDivs(container, index).filter(isPptxDiagramCycleTextBox);
   const groups = new Map<HTMLElement, HTMLElement[]>();
   for (const candidate of candidates) {
     const parent = candidate.parentElement;
@@ -8193,14 +8456,15 @@ function findPptxChild(element: Element, localName: string): Element | undefined
 
 function normalizePptxPlaceholderFonts(
   container: HTMLElement,
-  corrections: PptxPlaceholderFontCorrection[]
+  corrections: PptxPlaceholderFontCorrection[],
+  index?: PptxLayoutIndex
 ): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     if (!wrapper) {
       continue;
     }
-    const match = findPptxShapeElement(wrapper, correction);
+    const match = findPptxShapeElement(wrapper, correction, index);
     if (!match) {
       continue;
     }
@@ -8218,14 +8482,15 @@ function normalizePptxPlaceholderFonts(
 
 function normalizePptxAutofitLineHeights(
   container: HTMLElement,
-  corrections: PptxAutofitLineHeightCorrection[]
+  corrections: PptxAutofitLineHeightCorrection[],
+  index?: PptxLayoutIndex
 ): void {
   for (const correction of corrections) {
-    const wrapper = container.querySelector<HTMLElement>(`div[data-slide-index="${correction.slideIndex}"]`);
+    const wrapper = findPptxSlideWrapper(container, correction.slideIndex, index);
     if (!wrapper) {
       continue;
     }
-    const match = findPptxShapeElement(wrapper, correction);
+    const match = findPptxShapeElement(wrapper, correction, index);
     if (!match) {
       continue;
     }
@@ -8254,18 +8519,32 @@ function normalizePptxParagraphText(value: string): string {
 
 function findPptxShapeElement(
   wrapper: HTMLElement,
-  correction: PptxShapeGeometry
+  correction: PptxShapeGeometry,
+  index?: PptxLayoutIndex
 ): HTMLElement | undefined {
-  return findPptxGeometryElement(wrapper, correction, (element) => Boolean(element.textContent?.trim()));
+  return findPptxGeometryElement(wrapper, correction, (element) => Boolean(element.textContent?.trim()), index);
 }
 
+/**
+ * 在给定 wrapper 内按几何位置定位一个 shape。
+ *
+ * 与原实现的关键差别：几何比较放在 `predicate` 之前。
+ * 原实现把谓词塞进 `filter`，等于对每个绝对定位节点各跑一次子树查询
+ * （`querySelector("svg path")`），而真正符合几何的通常只有一两个。
+ * 几何值取自索引，也不再逐候选重复 `parseFloat`。
+ */
 function findPptxGeometryElement(
   wrapper: HTMLElement,
   correction: PptxShapeGeometry,
-  predicate: (element: HTMLElement) => boolean
+  predicate: (element: HTMLElement) => boolean,
+  index?: PptxLayoutIndex
 ): HTMLElement | undefined {
   let best: { element: HTMLElement; score: number } | undefined;
-  for (const canvas of findPptxSlideCanvases(wrapper)) {
+  const canvases = index
+    ? index.canvasesByWrapper.get(wrapper) ?? []
+    : findPptxSlideCanvases(wrapper);
+
+  for (const canvas of canvases) {
     const canvasWidth = parseCssPixelValue(canvas.style.width);
     const canvasHeight = parseCssPixelValue(canvas.style.height);
     if (!(canvasWidth > 0) || !(canvasHeight > 0)) {
@@ -8277,30 +8556,27 @@ function findPptxGeometryElement(
       width: correction.widthRatio * canvasWidth,
       height: correction.heightRatio * canvasHeight
     };
-    const candidates = Array.from(canvas.querySelectorAll<HTMLElement>("div")).filter(
-      (element) => element.style.position === "absolute" && predicate(element)
-    );
-    for (const element of candidates) {
-      const actual = {
-        left: parseCssPixelValue(element.style.left),
-        top: parseCssPixelValue(element.style.top),
-        width: parseCssPixelValue(element.style.width),
-        height: parseCssPixelValue(element.style.height)
-      };
+    const tolerance = Math.max(2, Math.min(canvasWidth, canvasHeight) * 0.005);
+    const candidates = index?.absoluteByCanvas.get(canvas) ?? collectPptxAbsoluteElements(canvas);
+
+    for (const candidate of candidates) {
       const deltas = [
-        Math.abs(actual.left - expected.left),
-        Math.abs(actual.top - expected.top),
-        Math.abs(actual.width - expected.width),
-        Math.abs(actual.height - expected.height)
+        Math.abs(candidate.left - expected.left),
+        Math.abs(candidate.top - expected.top),
+        Math.abs(candidate.width - expected.width),
+        Math.abs(candidate.height - expected.height)
       ];
-      const tolerance = Math.max(2, Math.min(canvasWidth, canvasHeight) * 0.005);
       if (deltas.some((delta) => delta > tolerance)) {
         continue;
       }
       const score = deltas.reduce((sum, delta) => sum + delta, 0);
-      if (!best || score < best.score) {
-        best = { element, score };
+      if (best && score >= best.score) {
+        continue;
       }
+      if (!predicate(candidate.element)) {
+        continue;
+      }
+      best = { element: candidate.element, score };
     }
   }
   return best?.element;
@@ -8310,8 +8586,8 @@ function hasInlineBackground(element: HTMLElement): boolean {
   return Boolean(element.style.background || element.style.backgroundColor || element.style.backgroundImage);
 }
 
-function normalizePptxMirroredText(container: HTMLElement): void {
-  const mirroredContainers = Array.from(container.querySelectorAll<HTMLElement>("div")).filter((element) => {
+function normalizePptxMirroredText(container: HTMLElement, index?: PptxLayoutIndex): void {
+  const mirroredContainers = collectPptxIndexedDivs(container, index).filter((element) => {
     const text = element.textContent?.trim();
     if (!text || element.children.length === 0) {
       return false;
