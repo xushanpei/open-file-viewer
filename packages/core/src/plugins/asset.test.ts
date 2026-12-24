@@ -471,6 +471,76 @@ describe("assetPlugin", () => {
     viewer.destroy();
   });
 
+  it("recognizes DOS EPS binary-wrapped PostScript headers", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const viewer = createViewer({
+      container,
+      file: dosEpsFile(
+        [
+          "%!PS-Adobe-3.0 EPSF-3.0",
+          "%%Title: DOS EPS Artwork",
+          "%%Creator: Open File Viewer",
+          "%%BoundingBox: 0 0 200 120",
+          "%%EOF"
+        ].join("\n")
+      ),
+      fileName: "dos-wrapped.eps",
+      plugins: [assetPlugin()]
+    });
+
+    await waitFor(() => Boolean(container.querySelector(".ofv-data-preview")));
+
+    expect(visibleText(container)).not.toContain("缺少 PostScript");
+    expect(container.textContent).toContain("PostScript 结构");
+    expect(container.textContent).toContain("PostScript PS-Adobe-3.0 EPSF-3.0");
+    expect(container.textContent).toContain("DOS EPS Artwork");
+    expect(container.textContent).toContain("0, 0, 200, 120 (200 x 120 pt)");
+
+    viewer.destroy();
+  });
+
+  it("keeps reporting DOS EPS wrappers without a PostScript header as invalid", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const viewer = createViewer({
+      container,
+      file: dosEpsFile("not a postscript payload"),
+      fileName: "broken-dos.eps",
+      plugins: [assetPlugin()]
+    });
+
+    await waitFor(() => Boolean(container.querySelector(".ofv-data-preview")));
+
+    expect(container.textContent).toContain("缺少 PostScript %! 或 PDF-compatible %PDF 文件头");
+
+    viewer.destroy();
+  });
+
+  it.each([
+    { label: "UTF-8 BOM", payload: "\uFEFF%!PS-Adobe-3.0 EPSF-3.0\n%%Title: BOM EPS\n%%BoundingBox: 0 0 100 50\n%%EOF" },
+    { label: "leading whitespace", payload: "\n\t  %!PS-Adobe-3.0 EPSF-3.0\n%%Title: Whitespace EPS\n%%BoundingBox: 0 0 100 50\n%%EOF" }
+  ])("ignores $label before the PostScript header", async ({ payload }) => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const viewer = createViewer({
+      container,
+      file: new Blob([payload]),
+      fileName: "padded.eps",
+      plugins: [assetPlugin()]
+    });
+
+    await waitFor(() => Boolean(container.querySelector(".ofv-data-preview")));
+
+    expect(visibleText(container)).not.toContain("缺少 PostScript");
+    expect(container.textContent).toContain("PostScript PS-Adobe-3.0 EPSF-3.0");
+
+    viewer.destroy();
+  });
+
   it.each(["modern", "legacy"] as const)("recognizes PDF-compatible Illustrator headers (%s)", async (build) => {
     const modernPdf = await import("pdfjs-dist");
     const legacyPdf = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -1344,6 +1414,24 @@ function sqliteVarUint(value: number): number[] {
     bytes.push(stack.pop() as number);
   }
   return bytes;
+}
+
+function dosEpsFile(postScript: string): Blob {
+  const psBytes = new TextEncoder().encode(postScript);
+  const headerSize = 30;
+  const bytes = new Uint8Array(headerSize + psBytes.length);
+  bytes.set([0xc5, 0xd0, 0xd3, 0xc6]);
+  setUint32Le(bytes, 4, headerSize);
+  setUint32Le(bytes, 8, psBytes.length);
+  bytes.set(psBytes, headerSize);
+  return new Blob([bytes]);
+}
+
+function setUint32Le(bytes: Uint8Array, offset: number, value: number): void {
+  bytes[offset] = value & 0xff;
+  bytes[offset + 1] = (value >>> 8) & 0xff;
+  bytes[offset + 2] = (value >>> 16) & 0xff;
+  bytes[offset + 3] = (value >>> 24) & 0xff;
 }
 
 function setUint16(bytes: Uint8Array, offset: number, value: number): void {
