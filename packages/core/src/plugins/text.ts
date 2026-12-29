@@ -173,7 +173,19 @@ const MAX_HIGHLIGHT_CHARS = 180_000;
 const MAX_RENDER_CHARS = 600_000;
 const prismLanguageLoads = new Map<string, Promise<void>>();
 
-export function textPlugin(): PreviewPlugin {
+export interface TextPluginOptions {
+  /** Show the wrap toggle button in the text preview header. Defaults to true. */
+  wrap?: boolean;
+  /** Show the copy button in the text preview header. Defaults to true. */
+  copy?: boolean;
+  /** Show the download button in the text preview header. Defaults to true. */
+  download?: boolean;
+}
+
+export function textPlugin(options: TextPluginOptions = {}): PreviewPlugin {
+  const showWrap = options.wrap !== false;
+  const showCopy = options.copy !== false;
+  const showDownload = options.download !== false;
   return {
     name: "text",
     match(file) {
@@ -371,7 +383,18 @@ export function textPlugin(): PreviewPlugin {
         status.textContent = messages.textDownloadReady;
       });
 
-      actions.append(wrapButton, copyButton, downloadButton, status);
+      if (showWrap) {
+        actions.append(wrapButton);
+      }
+      if (showCopy) {
+        actions.append(copyButton);
+      }
+      if (showDownload) {
+        actions.append(downloadButton);
+      }
+      if (showCopy || showDownload) {
+        actions.append(status);
+      }
       header.append(title, actions);
       const structureSummary = createTextStructureSummary(text, ext, lang, ctx.file.mimeType);
 

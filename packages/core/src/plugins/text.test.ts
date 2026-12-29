@@ -906,6 +906,25 @@ describe("textPlugin", () => {
     expect(container.querySelector(".ofv-code-container")?.classList.contains("is-wrapped")).toBe(false);
   });
 
+  it("hides header actions when the plugin options disable them", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    createViewer({
+      container,
+      file: new Blob(["name,amount\nA,1"], { type: "text/csv" }),
+      fileName: "report.csv",
+      locale: "en-US",
+      plugins: [textPlugin({ wrap: false, copy: false, download: false })]
+    });
+
+    await waitFor(() => Boolean(container.querySelector(".ofv-code-container code")));
+
+    expect(container.querySelectorAll(".ofv-code-action")).toHaveLength(0);
+    expect(container.querySelector(".ofv-code-status")).toBeNull();
+    expect(container.querySelector(".ofv-code-title")?.textContent).toContain("report.csv");
+  });
+
   it("wraps plain text by default for narrow containers", async () => {
     const container = document.createElement("div");
     document.body.append(container);
