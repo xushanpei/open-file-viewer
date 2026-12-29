@@ -6255,6 +6255,25 @@ a.ofv-xmind-topic-title:hover {
 }
 
 /* PDF Text Layer styling */
+.ofv-pdf-page-link {
+  position: absolute;
+  z-index: 1;
+  display: block;
+  box-sizing: border-box;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ofv-pdf-page-link:hover,
+.ofv-pdf-page-link:focus-visible {
+  background: var(--ofv-accent-soft);
+  outline: 1px solid var(--ofv-accent);
+  outline-offset: -1px;
+}
+
 .ofv-pdf-text-layer {
   position: absolute;
   left: 0;

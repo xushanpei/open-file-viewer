@@ -10,6 +10,8 @@ export type PdfWebFallbackScripts = "auto" | "never" | "always";
 type PdfDocumentProxyLike = {
   numPages: number;
   getPage(pageNumber: number): Promise<any>;
+  getDestination?(name: string): Promise<unknown[] | null>;
+  getPageIndex?(ref: { num: number; gen: number }): Promise<number>;
   destroy?: unknown;
   cleanup?: unknown;
 };
@@ -301,13 +303,22 @@ export async function renderPdfDocumentPreview(
       return true;
     }
     void renderPage(currentPage - 1, currentSize);
-    const top = Math.max(0, wrapper.offsetTop - 16);
+    // offsetTop can include the toolbar when the offset parent is the outer host.
+    const top = Math.max(0, scroller.scrollTop + wrapper.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16);
     if (typeof scroller.scrollTo === "function") {
       scroller.scrollTo({ top, behavior: "smooth" });
     } else {
       scroller.scrollTop = top;
     }
     return true;
+  };
+
+  const followLink = (page: number) => {
+    goToPage(page);
+    // Auto-height hosts scroll with an ancestor instead of the PDF scroller.
+    if (scroller.clientHeight > 0 && scroller.scrollHeight <= scroller.clientHeight) {
+      pageStates[page - 1]?.wrapper.scrollIntoView?.({ block: "start", inline: "nearest" });
+    }
   };
 
   const pageNavigator = createPdfPageNavigator(pdfDocument.numPages, messages, (page) => goToPage(page));
@@ -508,6 +519,9 @@ export async function renderPdfDocumentPreview(
             )
           );
         }
+        // Annotation loading must not delay the page or turn a broken link into a render error.
+        void renderPdfLinks(page, viewport, pdfDocument, state.wrapper, isCurrentRender, followLink, messages)
+          .catch(() => undefined);
       } catch (err) {
         if (!isCurrentRender()) return;
         console.error(`Failed to render PDF page ${pageIdx + 1}:`, err);
@@ -709,6 +723,136 @@ export async function renderPdfDocumentPreview(
       }
     }
   };
+}
+
+type PdfLinkAnnotation = {
+  subtype?: string;
+  annotationFlags?: number;
+  rect?: number[];
+  quadPoints?: ArrayLike<number> | null;
+  url?: string;
+  contentsObj?: { str?: string };
+  dest?: string | unknown[];
+};
+
+async function resolvePdfDestination(pdf: PdfDocumentProxyLike, destination: string | unknown[]): Promise<number | undefined> {
+  const explicit = typeof destination === "string" ? await pdf.getDestination?.(destination) : destination;
+  if (!Array.isArray(explicit)) return;
+  const ref = explicit[0];
+  let index: number | undefined;
+  if (typeof ref === "number") {
+    index = ref;
+  } else if (ref && typeof ref === "object" && "num" in ref && "gen" in ref &&
+      typeof ref.num === "number" && typeof ref.gen === "number") {
+    index = await pdf.getPageIndex?.({ num: ref.num, gen: ref.gen });
+  }
+  if (typeof index === "number" && Number.isInteger(index) && index >= 0 && index < pdf.numPages) {
+    return index + 1;
+  }
+}
+
+function pdfLinkRects(item: PdfLinkAnnotation): number[][] {
+  // PDF.js flattens QuadPoints to eight coordinates per line. The enclosing
+  // Rect can also cover unrelated text between the first and last line.
+  const points = item.quadPoints;
+  if (!points?.length) return Array.isArray(item.rect) && item.rect.length === 4 ? [item.rect] : [];
+  const rects: number[][] = [];
+  for (let i = 0; i + 7 < points.length; i += 8) {
+    const xs = [points[i], points[i + 2], points[i + 4], points[i + 6]];
+    const ys = [points[i + 1], points[i + 3], points[i + 5], points[i + 7]];
+    rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+  }
+  return rects;
+}
+
+async function renderPdfLinks(
+  page: { getAnnotations?(options: { intent: string }): Promise<PdfLinkAnnotation[]> },
+  viewport: { width: number; height: number; convertToViewportRectangle?(rect: number[]): number[] },
+  pdf: PdfDocumentProxyLike,
+  wrapper: HTMLElement,
+  isCurrent: () => boolean,
+  goToPage: (page: number) => void,
+  messages: PreviewMessages
+): Promise<void> {
+  if (!page.getAnnotations || !viewport.convertToViewportRectangle) return;
+  const annotations = await page.getAnnotations({ intent: "display" });
+  if (!isCurrent()) return;
+  const convert = viewport.convertToViewportRectangle;
+  const place = (item: PdfLinkAnnotation, makeLink: () => HTMLElement, before: Node | null = null) => {
+    let first = true;
+    for (const rect of pdfLinkRects(item)) {
+      if (!rect.every(Number.isFinite)) continue;
+      const [x1, y1, x2, y2] = convert.call(viewport, rect);
+      const left = Math.max(0, Math.min(x1, x2));
+      const top = Math.max(0, Math.min(y1, y2));
+      const width = Math.min(viewport.width, Math.max(x1, x2)) - left;
+      const height = Math.min(viewport.height, Math.max(y1, y2)) - top;
+      if (!(width > 0 && height > 0)) continue;
+      const link = makeLink();
+      if (!first) link.tabIndex = -1;
+      first = false;
+      link.className = "ofv-pdf-page-link";
+      link.style.left = `${left}px`;
+      link.style.top = `${top}px`;
+      link.style.width = `${width}px`;
+      link.style.height = `${height}px`;
+      wrapper.insertBefore(link, before);
+    }
+  };
+
+  // Place external links immediately. Reserve the annotation order for internal links,
+  // even if looking up a named destination takes longer than resolving later ones.
+  const pending: { item: PdfLinkAnnotation; destination: string | unknown[]; slot: Comment }[] = [];
+  for (const item of annotations) {
+    if (item?.subtype !== "Link" || ((item.annotationFlags ?? 0) & (1 | 2 | 32))) continue;
+    if (typeof item.url === "string") {
+      let url: URL;
+      try {
+        url = new URL(item.url);
+      } catch {
+        continue;
+      }
+      if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+      place(item, () => {
+        const anchor = document.createElement("a");
+        anchor.href = url.href;
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+        anchor.setAttribute("aria-label", url.href);
+        return anchor;
+      });
+    } else if (typeof item.dest === "string" || Array.isArray(item.dest)) {
+      const slot = document.createComment("PDF destination");
+      wrapper.append(slot);
+      pending.push({ item, destination: item.dest, slot });
+    }
+  }
+
+  // Limit concurrent requests to the PDF worker. A destination only becomes
+  // interactive once a valid page is known, and never steals a later click.
+  let next = 0;
+  const resolveNext = async () => {
+    while (isCurrent() && next < pending.length) {
+      const { item, destination, slot } = pending[next++];
+      const number = await resolvePdfDestination(pdf, destination).catch(() => undefined);
+      if (!isCurrent()) return;
+      if (number) {
+        place(item, () => {
+          const button = document.createElement("button");
+          button.type = "button";
+          const label = item.contentsObj?.str;
+          button.setAttribute("aria-label", (typeof label === "string" && label.trim()) ||
+            formatPreviewMessage(messages.pdfInternalLink ?? messages.pdfPageLabel, { page: number }));
+          button.addEventListener("click", () => {
+            if (isCurrent()) goToPage(number);
+          });
+          return button;
+        }, slot);
+      }
+      slot.remove();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(pending.length, 4) }, resolveNext));
 }
 
 function destroyPdfResource(resource: unknown): void {
