@@ -243,6 +243,12 @@ export function createViewer(options: PreviewOptions): FileViewer {
     goToPage(page) {
       return destroyed ? false : currentInstance?.goToPage?.(page) ?? false;
     },
+    selectCell(address) {
+      return destroyed ? false : currentInstance?.selectCell?.(address) ?? false;
+    },
+    getSelectedCells() {
+      return destroyed ? [] : currentInstance?.getSelectedCells?.() ?? [];
+    },
     getCurrentIndex() {
       return currentIndex;
     },

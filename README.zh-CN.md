@@ -501,6 +501,10 @@ officePlugin({
 
 `reason` 目前会标记为 `complex-docx` 或 `legacy-office`。如果转换接口返回的是可访问的 PDF URL，也可以直接 `return { url, fileName: "preview.pdf", mimeType: "application/pdf" }`。
 
+本地表格预览通过 `officePlugin({ sheet: {} })` 开启单元格选择。`th[data-cell]` 和 `td[data-cell]` 的值为可见 A1 地址。配置 `sheet.onCellClick(cell)` 获取单格，按住 Shift 点击或按 Shift 加方向键时 `sheet.onCellRangeSelect(cells)` 返回矩形内的单元格。普通方向键移动焦点，回车或空格确认。用 `--ofv-sheet-selection-color` 设置描边颜色。
+
+每个单元格包含 `sheetName`、`address`、`sourceAddress` 和显示文本 `text`。合并单元格只返回一次，跨窗口时保留原始锚点 `sourceAddress`。`viewer.selectCell?.("B2")` 只选择当前窗口中的单元格，不触发回调，无效地址返回 `false`。`viewer.getSelectedCells?.()` 返回当前快照。切换工作表、翻动窗口或重新加载后选中状态会清空。
+
 远程大文件可以配置 `convertRemote`。它会在浏览器下载原始 Office 文件之前执行，业务后端可接收源 URL，完成转换后返回支持 Range 请求的 PDF URL；返回 `null` 时仍回退到浏览器本地解析。这样 300MB PPTX 不必先完整下载并在前端解压：
 
 ```ts

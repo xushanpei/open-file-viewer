@@ -406,6 +406,10 @@ const plugins = [
 
 Preview quality for complex formats depends on browser capabilities, file structure, and the parser used by each plugin. The current version focuses on making every format enter a controlled preview path inside the container. High-fidelity Office, CAD, design, and proprietary binary formats can continue to integrate dedicated engines or server-side conversion.
 
+Opt in to cell selection with `officePlugin({ sheet: {} })` for locally rendered spreadsheets. Both `th[data-cell]` and `td[data-cell]` expose a visible A1 address. Use `sheet.onCellClick(cell)` for single cells or `sheet.onCellRangeSelect(cells)` for a rectangle selected by Shift-click or Shift+Arrow. Arrow keys move focus. Enter and Space confirm. Set `--ofv-sheet-selection-color` to customize the outline.
+
+Each cell has a `sheetName`, visible `address`, original `sourceAddress` and displayed `text`. A merged cell appears once, even if its anchor falls outside the visible window. `viewer.selectCell?.("B2")` selects a visible cell without firing callbacks and returns false for unavailable addresses. `viewer.getSelectedCells?.()` returns a snapshot. Changing the sheet or window, or reloading the document, clears the selection.
+
 Legacy `ppt` / `pps` files use a local OLE and PowerPoint Binary File Format preview path. It restores slide geometry, positioned text, master bitmap artwork, JPEG/PNG/TIFF assets, and common compressed EMF/WMF graphics without uploading the file. Unsupported drawing records fall back gracefully; use `officePlugin({ convert })` when pixel-identical Office rendering is required.
 
 Markdown code blocks display line numbers and a copy button in the upper-right corner. Copying preserves the code text and excludes line numbers; button labels and feedback use the existing `textCopy`, `textCopied`, and `textCopyFailed` messages.
