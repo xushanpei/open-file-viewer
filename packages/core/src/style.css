@@ -412,6 +412,14 @@
   color: inherit;
 }
 
+.ofv-ofd-page tspan.ofv-search-match {
+  paint-order: stroke;
+  stroke: var(--ofv-highlight);
+  stroke-width: 0.3em;
+  stroke-linejoin: round;
+  fill: #713f12;
+}
+
 /* PDF text is painted by the canvas underneath a transparent text layer. */
 .ofv-pdf-text-layer .ofv-search-match {
   background: rgba(250, 204, 21, 0.42);

@@ -389,6 +389,54 @@ describe("ofdPlugin", () => {
     expect(spans[1]?.getAttribute("dx")).toBeNull();
   });
 
+  it("searches one OFD TextCode across positioned glyphs without replacing SVG text with HTML", async () => {
+    const zip = new JSZip();
+    zip.file("Doc_0/Pages/Page_0/Content.xml", `<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+      <ofd:Content><ofd:Layer>
+        <ofd:TextObject Boundary="10 10 50 8" Size="4" CTM="1 0 0 1 0 0">
+          <ofd:TextCode X="0" Y="4" DeltaX="g 4 2">26327</ofd:TextCode>
+          <ofd:TextCode X="0" Y="8" DeltaX="g 4 4">甲 乙😀丙</ofd:TextCode>
+        </ofd:TextObject>
+        <ofd:TextObject Boundary="20 30 10 20" Size="4">
+          <ofd:TextCode X="1" Y="4" DeltaY="g 2 4">购买方</ofd:TextCode>
+          <ofd:TextCode X="5" Y="4">发票发票</ofd:TextCode>
+        </ofd:TextObject>
+      </ofd:Layer></ofd:Content>
+    </ofd:Page>`);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const viewer = createViewer({
+      container, file: await zip.generateAsync({ type: "arraybuffer" }), fileName: "search.ofd",
+      toolbar: true, plugins: [ofdPlugin()]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-ofd-page text")));
+    const svg = container.querySelector(".ofv-ofd-page svg")!;
+    const original = svg.innerHTML;
+    const input = container.querySelector<HTMLInputElement>(".ofv-toolbar-search input")!;
+    const search = (query: string, count: string, highlighted: string) => {
+      input.value = query;
+      input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      expect(container.querySelector(".ofv-toolbar-search-count")?.textContent).toBe(count);
+      expect(svg.querySelector("mark")).toBeNull();
+      const hits = Array.from(svg.querySelectorAll("tspan.ofv-search-match"));
+      expect(hits.every((node) => node.namespaceURI === "http://www.w3.org/2000/svg")).toBe(true);
+      expect(hits.map((node) => node.textContent).join("")).toBe(highlighted);
+    };
+    search("632", "1", "632");
+    search("2", "2", "22");
+    search("a".repeat(33000), "0", "");
+    search("7甲", "0", "");
+    search("甲乙", "0", "");
+    search("甲 乙", "1", "甲 乙");
+    search("😀丙", "1", "😀丙");
+    search("购买", "1", "购买");
+    search("方发", "0", "");
+    search("发票", "2", "发票发票");
+    search("", "", "");
+    expect(svg.innerHTML).toBe(original);
+    viewer.destroy();
+  });
+
   it("maps OFD font resource IDs to browser font stacks", async () => {
     const zip = new JSZip();
     zip.file(

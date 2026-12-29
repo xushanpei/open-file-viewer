@@ -175,7 +175,7 @@ type OfdTextObject = {
   fontFamily: string;
   letterSpacing?: number;
   deltaX?: number[];
-  vertical?: boolean;
+  continuesTextCode?: boolean;
   transform?: string;
   // CTM 文本的 x/y 是 Boundary 内相对坐标，页面尺寸估算需用 Boundary 原点
   boundsX?: number;
@@ -427,7 +427,7 @@ function parseOfdTextObject(element: Element, resources: OfdPageResources): OfdT
         weight,
         fontFamily,
         letterSpacing: objectLetterSpacing,
-        vertical: true,
+        continuesTextCode: index > 0,
         transform,
         boundsX: transform ? boundary.x : undefined,
         boundsY: transform ? boundary.y : undefined
@@ -624,6 +624,9 @@ function appendOfdText(svg: SVGElement, item: OfdTextObject): void {
   const text = document.createElementNS(svg.namespaceURI, "text");
   text.setAttribute("x", String(item.x));
   text.setAttribute("y", String(item.y));
+  if (item.continuesTextCode) {
+    text.setAttribute("data-ofv-continue", "");
+  }
   if (item.transform) {
     text.setAttribute("transform", item.transform);
   }

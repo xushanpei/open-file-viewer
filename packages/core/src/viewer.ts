@@ -1314,13 +1314,14 @@ function createSearchController(root: HTMLElement): {
   clear: () => void;
 } {
   const markerClass = "ofv-search-match";
+  const ofdMarkers: Element[] = [];
 
   const clear = () => {
     const markers = collectSearchRoots(root).flatMap((searchRoot) => [
       ...searchRoot.querySelectorAll(`mark.${markerClass}`)
-    ]);
+    ]).concat(ofdMarkers.splice(0));
     for (const marker of markers) {
-      marker.replaceWith(document.createTextNode(marker.textContent || ""));
+      marker.replaceWith(marker.ownerDocument.createTextNode(marker.textContent || ""));
     }
     collectSearchRoots(root).forEach((searchRoot) => searchRoot.normalize());
   };
@@ -1334,9 +1335,15 @@ function createSearchController(root: HTMLElement): {
 
     const textNodes = collectSearchRoots(root).flatMap((searchRoot) => collectSearchableTextNodes(searchRoot));
     let count = 0;
-    let firstMatch: HTMLElement | undefined;
+    let firstMatch: Element | undefined;
 
     for (const node of textNodes) {
+      if (Array.isArray(node)) {
+        const before = ofdMarkers.length;
+        count += highlightOfdText(node, normalizedQuery, markerClass, ofdMarkers);
+        firstMatch ||= ofdMarkers[before];
+        continue;
+      }
       const text = node.nodeValue || "";
       const lowerText = text.toLowerCase();
       const lowerQuery = normalizedQuery.toLowerCase();
@@ -1388,12 +1395,55 @@ function collectSearchRoots(root: HTMLElement): HTMLElement[] {
   return roots;
 }
 
-function collectSearchableTextNodes(root: HTMLElement): Text[] {
-  const nodes: Text[] = [];
+// A single OFD TextCode can be split into individually positioned SVG glyphs.
+// Keep their original containers, coordinates and transforms during highlighting.
+function highlightOfdText(nodes: Text[], query: string, markerClass: string, markers: Element[]): number {
+  const text = nodes.map((node) => node.data).join("").toLowerCase();
+  const needle = query.toLowerCase();
+  let index = text.indexOf(needle);
+  let count = 0;
+  let offset = 0;
+  for (const node of nodes) {
+    if (index === -1) break;
+    const end = offset + node.length;
+    if (index >= end) {
+      offset = end;
+      continue;
+    }
+    const doc = node.ownerDocument;
+    const fragment = doc.createDocumentFragment();
+    let start = 0;
+    while (index !== -1 && index < end) {
+      const left = Math.max(0, index - offset);
+      const right = Math.min(index + needle.length, end) - offset;
+      if (left > start) fragment.append(node.data.slice(start, left));
+      const marker = doc.createElementNS("http://www.w3.org/2000/svg", "tspan");
+      marker.setAttribute("class", markerClass);
+      marker.textContent = node.data.slice(left, right);
+      fragment.append(marker);
+      markers.push(marker);
+      start = right;
+      if (index + needle.length > end) break;
+      count += 1;
+      index = text.indexOf(needle, index + needle.length);
+    }
+    if (start < node.length) fragment.append(node.data.slice(start));
+    offset = end;
+    node.replaceWith(fragment);
+  }
+  return count;
+}
+
+function ofdTextElement(parent: Element | null): Element | null {
+  return parent?.namespaceURI === "http://www.w3.org/2000/svg" ? parent.closest(".ofv-ofd-page text") : null;
+}
+
+function collectSearchableTextNodes(root: HTMLElement): Array<Text | Text[]> {
+  const nodes: Array<Text | Text[]> = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;
-      if (!parent || !node.nodeValue?.trim()) {
+      if (!parent || (!node.nodeValue?.trim() && !ofdTextElement(parent))) {
         return NodeFilter.FILTER_REJECT;
       }
       if (["SCRIPT", "STYLE", "TEXTAREA", "INPUT", "BUTTON"].includes(parent.tagName)) {
@@ -1406,9 +1456,23 @@ function collectSearchableTextNodes(root: HTMLElement): Text[] {
     }
   });
 
+  let previous: Element | null = null;
+  let run: Text[] = [];
   let current = walker.nextNode();
   while (current) {
-    nodes.push(current as Text);
+    const text = ofdTextElement(current.parentElement);
+    if (!text) {
+      nodes.push(current as Text);
+    } else {
+      const continues = previous && (text === previous ||
+        (text.hasAttribute("data-ofv-continue") && text.previousElementSibling === previous));
+      if (!continues) {
+        run = [];
+        nodes.push(run);
+      }
+      run.push(current as Text);
+    }
+    previous = text;
     current = walker.nextNode();
   }
   return nodes;
