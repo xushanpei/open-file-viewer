@@ -521,6 +521,8 @@ officePlugin({
 
 `maxZoom` 用于自定义 Office 工具栏的最大缩放倍数，默认值仍为 `3`（300%）。
 
+使用 `officePlugin({ pptx: { showHiddenSlides: false } })` 可以在本地 PPTX 预览和文字回退中跳过隐藏幻灯片。默认显示全部幻灯片。此选项只改变预览，原文件仍包含隐藏内容。
+
 视频预览中，MP4、WebM、MOV 等浏览器原生格式不需要额外依赖；HLS 由内置的 `hls.js` 处理；FLV 和 MPEG-TS/M2TS 属于可选增强能力，需要业务项目自行安装 `mpegts.js`。未安装时会展示下载 fallback，避免安装 `@open-file-viewer/core` 时被 `mpegts.js` 的 git 子依赖影响。
 
 如果业务确实需要 FLV/M2TS，并且 pnpm 11 开启了 `blockExoticSubdeps`，可以在业务项目中覆盖 `mpegts.js` 的传递依赖：
