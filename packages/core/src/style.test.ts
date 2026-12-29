@@ -236,7 +236,7 @@ describe("core responsive styles", () => {
     expect(rule(".ofv-slide")).toContain("overflow-wrap: anywhere");
     expect(rule(".ofv-pptx-viewer")).toContain("overflow: auto");
     expect(rule(".ofv-pptx-viewer > div[data-slide-index]")).toContain("max-width: 100%");
-    expect(rule(".ofv-pptx-viewer > div[data-slide-index]")).toContain("overflow: auto");
+    expect(rule(".ofv-pptx-viewer > div[data-slide-index]")).toContain("overflow: visible");
     expect(rule(".ofv-pptx-circle-callout-text")).toContain("align-items: center");
     expect(rule(".ofv-pptx-circle-callout-text")).toContain("justify-content: center");
     expect(rule(".ofv-pptx-circle-callout-text")).toContain("white-space: pre-line");

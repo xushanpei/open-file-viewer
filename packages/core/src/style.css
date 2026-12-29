@@ -2959,7 +2959,8 @@
   box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
-  overflow: auto;
+  /* The deck owns horizontal scrolling at every zoom, including 100%. */
+  overflow: visible;
   overflow-wrap: anywhere;
 }
 
