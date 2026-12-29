@@ -1561,6 +1561,64 @@ describe("createViewer", () => {
     }
   });
 
+  it("toggles css fullscreen without calling the native fullscreen api", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const viewer = createViewer({
+      container,
+      file: new Blob(["hello"], { type: "text/plain" }),
+      fileName: "hello.txt",
+      toolbar: {
+        zoom: false,
+        rotate: false,
+        download: false,
+        print: false,
+        search: false,
+        fullscreenMode: "css"
+      },
+      plugins: [
+        {
+          name: "css-fullscreen-text",
+          match: () => true,
+          render(ctx) {
+            ctx.viewport.textContent = ctx.file.name;
+            return { destroy: vi.fn() };
+          }
+        }
+      ]
+    });
+
+    await waitFor(() => container.textContent?.includes("hello.txt") === true);
+
+    const host = container.querySelector<HTMLElement>(".ofv-host")!;
+    const requestFullscreen = vi.fn();
+    host.requestFullscreen = requestFullscreen;
+
+    const button = container.querySelector<HTMLButtonElement>('button[aria-label="Open preview fullscreen"]');
+    expect(button).not.toBeNull();
+
+    button?.click();
+    expect(requestFullscreen).not.toHaveBeenCalled();
+    expect(host.classList.contains("ofv-fullscreen-css")).toBe(true);
+    expect(document.body.classList.contains("ofv-fullscreen-lock")).toBe(true);
+    expect(button?.getAttribute("aria-label")).toBe("Exit fullscreen");
+    expect(button?.getAttribute("aria-pressed")).toBe("true");
+
+    button?.click();
+    expect(host.classList.contains("ofv-fullscreen-css")).toBe(false);
+    expect(document.body.classList.contains("ofv-fullscreen-lock")).toBe(false);
+    expect(button?.getAttribute("aria-label")).toBe("Open preview fullscreen");
+    expect(button?.getAttribute("aria-pressed")).toBe("false");
+
+    button?.click();
+    expect(host.classList.contains("ofv-fullscreen-css")).toBe(true);
+
+    viewer.destroy();
+    expect(host.classList.contains("ofv-fullscreen-css")).toBe(false);
+    expect(document.body.classList.contains("ofv-fullscreen-lock")).toBe(false);
+  });
+
   it("honors custom labels, titles, and icons for the exit-fullscreen state", async () => {
     const container = document.createElement("div");
     document.body.append(container);

@@ -86,6 +86,32 @@
   overflow: hidden;
 }
 
+/*
+ * CSS 全屏（toolbar.fullscreenMode === "css"）：
+ * 不调用原生 Fullscreen API，避免移动端浏览器把预览强制切换为横屏。
+ * 由工具栏按钮切换 .ofv-fullscreen-css，并给 body 加滚动锁。
+ */
+.ofv-host.ofv-fullscreen-css {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  width: auto;
+  max-width: none;
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  border-radius: 0;
+  padding-top: env(safe-area-inset-top);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  background: var(--ofv-bg, #eef1f6);
+}
+
+body.ofv-fullscreen-lock {
+  overflow: hidden !important;
+}
+
 .ofv-viewport {
   container-type: inline-size;
   flex: 1 1 auto;
