@@ -3681,6 +3681,63 @@ describe("officePlugin", () => {
     );
   });
 
+  it.each([
+    { format: "docx", scroller: ".ofv-viewport" },
+    { format: "pptx", scroller: ".ofv-viewport" },
+    { format: "pptx", scroller: ".ofv-pptx-viewer" }
+  ])("scrolls $scroller to the requested $format page", async ({ format, scroller }) => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const onLoad = vi.fn();
+    const viewer = createViewer({
+      container,
+      file: format === "pptx" ? await createMinimalPptx() : await createMinimalDocx("First page"),
+      fileName: "pages." + format,
+      plugins: [officePlugin()],
+      onLoad
+    });
+    await waitFor(() => onLoad.mock.calls.length === 1);
+
+    // Give the single-page renderer fixture a second page and a measurable scroll offset.
+    const first = container.querySelector<HTMLElement>(
+      format === "pptx" ? ".ofv-pptx-viewer > div[data-slide-index]" : ".ofv-docx-page-frame"
+    )!;
+    const second = first.cloneNode(true) as HTMLElement;
+    if (format === "pptx") second.dataset.slideIndex = "1";
+    first.after(second);
+    const target = container.querySelector<HTMLElement>(scroller)!;
+    target.style.overflowY = "auto";
+    Object.defineProperties(target, { clientHeight: { value: 480 }, scrollHeight: { value: 1400 } });
+    target.scrollTop = 60;
+    const scrollTo = vi.fn();
+    target.scrollTo = scrollTo;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 800, 480));
+    vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 700, 800, 600));
+
+    expect(viewer.goToPage(2)).toBe(true);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 644, behavior: "smooth" });
+    viewer.destroy();
+  });
+
+  it("does not treat slide markup embedded in a Word HTML document as a PPTX page", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const html = '<html><body><div class="ofv-pptx-viewer"><div data-slide-index="0">Saved preview</div></div></body></html>';
+    const onLoad = vi.fn();
+    const viewer = createViewer({
+      container,
+      file: new Blob([html], { type: "application/msword" }),
+      fileName: "preview.doc",
+      plugins: [officePlugin()],
+      onLoad
+    });
+    await waitFor(() => onLoad.mock.calls.length === 1);
+
+    expect(container.querySelector(".ofv-word-html-document .ofv-pptx-viewer > div[data-slide-index]")).toBeTruthy();
+    expect(viewer.goToPage(1)).toBe(false);
+    viewer.destroy();
+  });
+
   it("restores PPTX reading position and zoom after an adaptive rerender", async () => {
     const container = document.createElement("div");
     document.body.append(container);

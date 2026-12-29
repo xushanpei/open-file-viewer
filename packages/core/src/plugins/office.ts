@@ -289,9 +289,9 @@ export function officePlugin(options: OfficePluginOptions = {}): PreviewPlugin {
             delegatedInstance?.goToPage?.(page) ||
             goToRenderedPage(
               panel,
-              ".ofv-docx-page-frame, .ofv-docx-textbox-page, .ofv-wordml-page, .ofv-msdoc-page, .ofv-slide, .ofv-ppt-binary-slide",
+              ".ofv-docx-page-frame, .ofv-docx-textbox-page, .ofv-wordml-page, .ofv-msdoc-page, :scope > .ofv-pptx-viewer > div[data-slide-index], .ofv-slide, .ofv-ppt-binary-slide",
               page,
-              panel
+              getPresentationScroller(panel)
             )
           );
         },
