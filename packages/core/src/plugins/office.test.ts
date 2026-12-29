@@ -3570,6 +3570,79 @@ describe("officePlugin", () => {
     expect(utifMock.decode).not.toHaveBeenCalled();
   });
 
+  it("shows hidden PPTX slides by default and can exclude them in presentation order", async () => {
+    const deck = await createPptxVisibilityFixture();
+    for (const showHiddenSlides of [undefined, true, false]) {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const before = openPptx.mock.calls.length;
+      const viewer = createViewer({
+        container,
+        file: deck,
+        fileName: "slides.pptx",
+        plugins: [officePlugin(showHiddenSlides === undefined ? {} : { pptx: { showHiddenSlides } })]
+      });
+      await waitFor(() => openPptx.mock.calls.length === before + 1);
+
+      const zip = await JSZip.loadAsync(openPptx.mock.calls[before][0] as ArrayBuffer);
+      const xml = await zip.file("ppt/presentation.xml")!.async("text");
+      const doc = new DOMParser().parseFromString(xml, "application/xml");
+      const ids = Array.from(doc.getElementsByTagNameNS("*", "sldId"), (node) => node.getAttribute("r:id"));
+      expect(ids).toEqual(showHiddenSlides === false ? ["rId3", "rId1"] : ["rId3", "rId2", "rId1", "rId4"]);
+      expect(container.querySelector(".ofv-presentation-summary")?.getAttribute("data-slide-count")).toBe(String(ids.length));
+      viewer.destroy();
+    }
+  });
+
+  it("excludes hidden PPTX slides from the text fallback for a mislabeled deck", async () => {
+    pptxRenderMode.value = "hang";
+    (globalThis as { __OFV_PPTX_RENDER_TIMEOUT_MS__?: number }).__OFV_PPTX_RENDER_TIMEOUT_MS__ = 80;
+    const container = document.createElement("div");
+    document.body.append(container);
+    createViewer({
+      container, file: await createPptxVisibilityFixture(), fileName: "deck.ppt",
+      plugins: [officePlugin({ pptx: { showHiddenSlides: false } })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-presentation-slides .ofv-slide")));
+    expect(Array.from(container.querySelectorAll(".ofv-slide h4"), (node) => node.textContent)).toEqual(["Third", "First"]);
+    expect(container.textContent).not.toContain("Draft");
+  });
+
+  it("does not hand an entirely hidden PPTX deck to the renderer", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const before = openPptx.mock.calls.length;
+    createViewer({
+      container, file: await createPptxVisibilityFixture(true), fileName: "all-hidden.pptx",
+      plugins: [officePlugin({ pptx: { showHiddenSlides: false } })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pptx-viewer")));
+    expect(container.querySelector(".ofv-presentation-summary")?.getAttribute("data-slide-count")).toBe("0");
+    expect(container.querySelector(".ofv-pptx-viewer")?.textContent).toBeTruthy();
+    expect(container.textContent).not.toContain("Draft");
+    expect(openPptx).toHaveBeenCalledTimes(before);
+  });
+  it.each(["prefix", "separator"])("keeps the real PPTX renderer in sync with the filtered slide list (%s)", async (variant) => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const before = openPptx.mock.calls.length;
+    const source = await JSZip.loadAsync(await createPptxVisibilityFixture());
+    const part = variant === "prefix" ? "ppt/presentation.xml" : "ppt/_rels/presentation.xml.rels";
+    const xml = await source.file(part)!.async("text");
+    source.file(part, variant === "prefix"
+      ? xml.replaceAll("r:id=", "o:id=").replace("xmlns:r=", "xmlns:o=")
+      : xml.replace("slides/slide2.xml", "slides\\slide2.xml"));
+    createViewer({
+      container, file: await source.generateAsync({ type: "arraybuffer" }), fileName: "order.pptx",
+      plugins: [officePlugin({ pptx: { showHiddenSlides: false } })]
+    });
+    await waitFor(() => openPptx.mock.calls.length === before + 1);
+    const renderer = await vi.importActual<typeof import("@aiden0z/pptx-renderer")>("@aiden0z/pptx-renderer");
+    const parts = await renderer.parseZip(openPptx.mock.calls[before][0] as ArrayBuffer);
+    expect(renderer.buildPresentation(parts).slides.map((slide) => slide.slidePath))
+      .toEqual(["ppt/slides/slide3.xml", "ppt/slides/slide1.xml"]);
+  });
+
   it("converts embedded PPTX TIFF media to PNG before rendering", async () => {
     const container = document.createElement("div");
     const callsBefore = openPptx.mock.calls.length;
@@ -5592,6 +5665,27 @@ async function createWorkbookWithRichValueCellImage(): Promise<Blob> {
     type: "blob",
     mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   });
+}
+
+async function createPptxVisibilityFixture(allHidden = false): Promise<Blob> {
+  const zip = new JSZip();
+  const p = "http://schemas.openxmlformats.org/presentationml/2006/main";
+  const r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const order = [3, 2, 1, 4];
+  zip.file("ppt/presentation.xml", `<p:presentation xmlns:p="${p}" xmlns:r="${r}"><p:sldIdLst>
+    ${order.map((n) => `<p:sldId id="${255 + n}" r:id="rId${n}"/>`).join("")}
+  </p:sldIdLst></p:presentation>`);
+  zip.file("ppt/_rels/presentation.xml.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    ${order.map((n) => `<Relationship Id="rId${n}" Type="${r}/slide" Target="slides/slide${n}.xml"/>`).join("")}
+  </Relationships>`);
+  const flags = ["", 'show="false"', 'show="1"', 'show="0"'];
+  ["First", "Draft A", "Third", "Draft B"].forEach((title, index) => {
+    zip.file(`ppt/slides/slide${index + 1}.xml`, `<p:sld xmlns:p="${p}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+      ${allHidden ? 'show="0"' : flags[index]}>
+      <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${title}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+    </p:sld>`);
+  });
+  return zip.generateAsync({ type: "blob" });
 }
 
 async function createMinimalPptx(): Promise<Blob> {

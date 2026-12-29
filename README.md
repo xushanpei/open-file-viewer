@@ -412,6 +412,8 @@ Markdown code blocks display line numbers and a copy button in the upper-right c
 
 Office previews accept `officePlugin({ maxZoom })`; the default ceiling remains `3` (300%). For large remote Office files, `officePlugin({ convertRemote })` can call a backend conversion service before the browser downloads the original package and return a range-enabled PDF URL for progressive preview.
 
+Use `officePlugin({ pptx: { showHiddenSlides: false } })` to skip hidden slides in local PPTX previews and text fallback. All slides are shown by default. This is a display option. The original file still contains hidden content.
+
 Plugin order matters because the first matching plugin renders the file. For example, `csv` and `tsv` can match both `textPlugin()` and `officePlugin()`; place `officePlugin()` earlier if you want spreadsheet-style table preview.
 
 ### DWG / DWF Preview Model

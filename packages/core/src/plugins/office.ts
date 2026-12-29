@@ -174,6 +174,8 @@ export interface OfficePluginOptions {
   /** Maximum toolbar zoom for Office previews. Defaults to 3 (300%). */
   maxZoom?: number;
   docx?: Partial<docxPreview.Options>;
+  /** Show hidden slides in local PPTX previews by default. */
+  pptx?: { showHiddenSlides?: boolean };
   pdf?: PdfPluginOptions;
 }
 
@@ -236,7 +238,7 @@ export function officePlugin(options: OfficePluginOptions = {}): PreviewPlugin {
       } else if (packageFormat === "xlsx" && !sheetExtensions.has(extension)) {
         await renderSheet(panel, arrayBuffer, "xlsx", ctx.options.messages);
       } else if (packageFormat === "pptx" && !["pptx", "pptm", "ppsx", "ppsm", "potx", "potm"].includes(extension)) {
-        disposePptx = await renderPptx(panel, arrayBuffer);
+        disposePptx = await renderPptx(panel, arrayBuffer, options.pptx);
       } else if (fileIsDocx(extension)) {
         disposeDocxFit = await renderDocx(panel, arrayBuffer, ctx.options.fit, options.docx);
       } else if (extension === "rtf") {
@@ -249,13 +251,13 @@ export function officePlugin(options: OfficePluginOptions = {}): PreviewPlugin {
         renderFlatOds(panel, await readTextFromBuffer(arrayBuffer));
       } else if (
         packagedOfficeCandidates.has(extension) &&
-        (await renderPackagedOfficePreview(panel, arrayBuffer, extension, ctx.options.fit, ctx.options.messages, options.docx))
+        (await renderPackagedOfficePreview(panel, arrayBuffer, extension, ctx.options.fit, ctx.options.messages, options))
       ) {
         // Rendered by package sniffing.
       } else if (sheetExtensions.has(extension)) {
         await renderSheet(panel, arrayBuffer, extension, ctx.options.messages);
       } else if (["pptx", "pptm", "ppsx", "ppsm", "potx", "potm"].includes(extension)) {
-        disposePptx = await renderPptx(panel, arrayBuffer);
+        disposePptx = await renderPptx(panel, arrayBuffer, options.pptx);
       } else if (extension === "odp") {
         await renderOdp(panel, arrayBuffer);
       } else if (extension === "fodp") {
@@ -6745,12 +6747,72 @@ function encodeA1(rowIndex: number, columnIndex: number): string {
   return `${column}${rowIndex + 1}`;
 }
 
-async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise<(() => void) | undefined> {
+function pptxSlideEntries(zip: JSZip): JSZip.JSZipObject[] {
+  return Object.values(zip.files)
+    .filter((entry) => !entry.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
+    .sort((a, b) => slideNumberFromPath(a.name) - slideNumberFromPath(b.name));
+}
+
+async function selectVisiblePptxSlides(zip: JSZip) {
+  const path = "ppt/presentation.xml";
+  const xml = await zip.file(path)?.async("text");
+  const presentation = xml ? parseOfficeXml(xml) : undefined;
+  const list = presentation?.getElementsByTagNameNS("*", "sldIdLst")[0];
+  const relationships = await readPptxRelationships(zip, path);
+  const targets = new Map(relationships.map((rel) => [rel.id, resolvePptxRelationshipTarget(path, rel.target.replaceAll("\\", "/"))]));
+  let filtered = false;
+  const ordered = Array.from(list?.children || []).flatMap((id) => {
+    const ref = id.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "id") || id.getAttribute("r:id");
+    // The renderer looks up the literal r:id attribute, even when the XML uses an alias.
+    if (ref && !id.hasAttribute("r:id")) {
+      presentation!.documentElement.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:r", OFFICE_RELATIONSHIPS_NAMESPACE);
+      id.removeAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "id");
+      id.setAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "r:id", ref);
+      filtered = true;
+    }
+    const target = ref && targets.get(ref);
+    const entry = target && zip.file(target);
+    return entry ? [{ id, entry }] : [];
+  });
+
+  // Keep the same order for the renderer, layout corrections and text fallback.
+  const slides: JSZip.JSZipObject[] = [];
+  const parts = ordered.length ? ordered : pptxSlideEntries(zip).map((entry) => ({ entry, id: undefined }));
+  for (const { entry, id } of parts) {
+    const slide = parseOfficeXml(await entry.async("text"));
+    if (!slide || slide.documentElement.localName !== "sld") {
+      throw new Error("Cannot determine PPTX slide visibility");
+    }
+    const show = slide.documentElement.getAttribute("show")?.trim();
+    if (show !== "0" && show !== "false") {
+      slides.push(entry);
+      continue;
+    }
+    filtered = true;
+    if (id) {
+      id.remove();
+    } else {
+      zip.remove(entry.name);
+    }
+  }
+  if (filtered && ordered.length && presentation) {
+    zip.file(path, new XMLSerializer().serializeToString(presentation));
+  }
+  return { slides, filtered };
+}
+
+async function renderPptx(
+  panel: HTMLElement,
+  arrayBuffer: ArrayBuffer,
+  options?: OfficePluginOptions["pptx"]
+): Promise<(() => void) | undefined> {
   const container = document.createElement("div");
   container.className = "ofv-pptx-viewer";
   let insight: PresentationInsight | undefined;
   let zip: JSZip | undefined;
   let renderBuffer = arrayBuffer;
+  let slides: JSZip.JSZipObject[] = [];
+  let filtered = false;
   let placeholderFontCorrections: PptxPlaceholderFontCorrection[] = [];
   let autofitLineHeightCorrections: PptxAutofitLineHeightCorrection[] = [];
   let shapeFillCorrections: PptxShapeFillCorrection[] = [];
@@ -6762,19 +6824,34 @@ async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise
 
   try {
     zip = await JSZip.loadAsync(arrayBuffer);
-    insight = await inspectPptxPresentation(zip);
+    if (options?.showHiddenSlides === false) {
+      ({ slides, filtered } = await selectVisiblePptxSlides(zip));
+    } else {
+      slides = pptxSlideEntries(zip);
+    }
+    insight = await inspectPptxPresentation(zip, slides);
     await renderPresentationInsight(panel, insight);
+    if (filtered && slides.length === 0) {
+      container.textContent = "没有可显示的幻灯片。";
+      panel.append(container);
+      return;
+    }
   } catch (error) {
     console.warn("PPTX structure insight extraction failed:", error);
+    if (options?.showHiddenSlides === false) {
+      container.textContent = "无法读取幻灯片的显示状态。";
+      panel.append(container);
+      return;
+    }
   }
   if (zip) {
     try {
-      placeholderFontCorrections = await inspectPptxPlaceholderFontCorrections(zip);
+      placeholderFontCorrections = await inspectPptxPlaceholderFontCorrections(zip, slides);
     } catch (error) {
       console.warn("PPTX placeholder font extraction failed:", error);
     }
     try {
-      autofitLineHeightCorrections = await inspectPptxAutofitLineHeightCorrections(zip);
+      autofitLineHeightCorrections = await inspectPptxAutofitLineHeightCorrections(zip, slides);
     } catch (error) {
       console.warn("PPTX autofit line-height extraction failed:", error);
     }
@@ -6786,14 +6863,19 @@ async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise
         textAlignmentCorrections,
         imageClipCorrections,
         transparentChartCorrections
-      } = await inspectPptxVisualCorrections(zip));
+      } = await inspectPptxVisualCorrections(zip, slides));
     } catch (error) {
       console.warn("PPTX visual correction extraction failed:", error);
     }
     try {
-      renderBuffer = (await preparePptxRenderBuffer(zip)) || arrayBuffer;
+      renderBuffer = (await preparePptxRenderBuffer(zip, filtered)) || arrayBuffer;
     } catch (error) {
       console.warn("PPTX media normalization failed:", error);
+      if (filtered && insight) {
+        panel.append(container);
+        renderPptxTextFallback(container, insight);
+        return;
+      }
     }
   }
 
@@ -6847,7 +6929,7 @@ async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise
       return;
     }
     if (zip) {
-      renderPptxTextFallback(container, await inspectPptxPresentation(zip));
+      renderPptxTextFallback(container, await inspectPptxPresentation(zip, slides));
       return;
     }
     container.textContent =
@@ -6859,13 +6941,13 @@ async function renderPptx(panel: HTMLElement, arrayBuffer: ArrayBuffer): Promise
 
 const OFFICE_RELATIONSHIPS_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-async function preparePptxRenderBuffer(zip: JSZip): Promise<ArrayBuffer | undefined> {
+async function preparePptxRenderBuffer(zip: JSZip, filtered: boolean): Promise<ArrayBuffer | undefined> {
   const promotedSvgImages = await promotePptxSvgImages(zip);
   const convertedTiffBuffer = await convertPptxTiffImages(zip);
   if (convertedTiffBuffer) {
     return convertedTiffBuffer;
   }
-  return promotedSvgImages ? zip.generateAsync({ type: "arraybuffer" }) : undefined;
+  return filtered || promotedSvgImages ? zip.generateAsync({ type: "arraybuffer" }) : undefined;
 }
 
 async function promotePptxSvgImages(zip: JSZip): Promise<boolean> {
@@ -7586,7 +7668,7 @@ function findPptxDiagramCycleTextLayer(element: HTMLElement): HTMLElement | unde
   return descendants.find((candidate) => candidate.style.position === "absolute") || descendants[0];
 }
 
-async function inspectPptxPlaceholderFontCorrections(zip: JSZip): Promise<PptxPlaceholderFontCorrection[]> {
+async function inspectPptxPlaceholderFontCorrections(zip: JSZip, slideEntries: JSZip.JSZipObject[]): Promise<PptxPlaceholderFontCorrection[]> {
   const presentationXml = await zip.file("ppt/presentation.xml")?.async("text");
   const presentation = presentationXml ? parseOfficeXml(presentationXml) : undefined;
   const slideSize = presentation
@@ -7598,9 +7680,6 @@ async function inspectPptxPlaceholderFontCorrections(zip: JSZip): Promise<PptxPl
     return [];
   }
 
-  const slideEntries = Object.values(zip.files)
-    .filter((entry) => !entry.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
-    .sort((a, b) => slideNumberFromPath(a.name) - slideNumberFromPath(b.name));
   const corrections: PptxPlaceholderFontCorrection[] = [];
 
   for (const [slideIndex, entry] of slideEntries.entries()) {
@@ -7654,7 +7733,7 @@ async function inspectPptxPlaceholderFontCorrections(zip: JSZip): Promise<PptxPl
 }
 
 async function inspectPptxAutofitLineHeightCorrections(
-  zip: JSZip
+  zip: JSZip, slideEntries: JSZip.JSZipObject[]
 ): Promise<PptxAutofitLineHeightCorrection[]> {
   const presentationXml = await zip.file("ppt/presentation.xml")?.async("text");
   const presentation = presentationXml ? parseOfficeXml(presentationXml) : undefined;
@@ -7667,9 +7746,6 @@ async function inspectPptxAutofitLineHeightCorrections(
     return [];
   }
 
-  const slideEntries = Object.values(zip.files)
-    .filter((entry) => !entry.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
-    .sort((a, b) => slideNumberFromPath(a.name) - slideNumberFromPath(b.name));
   const corrections: PptxAutofitLineHeightCorrection[] = [];
 
   for (const [slideIndex, entry] of slideEntries.entries()) {
@@ -7715,7 +7791,7 @@ async function inspectPptxAutofitLineHeightCorrections(
   return corrections;
 }
 
-async function inspectPptxVisualCorrections(zip: JSZip): Promise<{
+async function inspectPptxVisualCorrections(zip: JSZip, slideEntries: JSZip.JSZipObject[]): Promise<{
   shapeFillCorrections: PptxShapeFillCorrection[];
   autoNumberingCorrections: PptxAutoNumberingCorrection[];
   autofitWrapCorrections: PptxAutofitWrapCorrection[];
@@ -7748,9 +7824,6 @@ async function inspectPptxVisualCorrections(zip: JSZip): Promise<{
     };
   }
 
-  const slideEntries = Object.values(zip.files)
-    .filter((entry) => !entry.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
-    .sort((a, b) => slideNumberFromPath(a.name) - slideNumberFromPath(b.name));
   for (const [slideIndex, entry] of slideEntries.entries()) {
     const slide = parseOfficeXml(await entry.async("text"));
     if (!slide) {
@@ -8418,7 +8491,7 @@ async function renderPackagedOfficePreview(
   extension: string,
   fit: PreviewFit,
   messages: PreviewMessages,
-  docxOptions?: Partial<docxPreview.Options>
+  options: OfficePluginOptions
 ): Promise<boolean> {
   let zip: JSZip;
   try {
@@ -8432,7 +8505,7 @@ async function renderPackagedOfficePreview(
   const contentXml = zip.file(/(^|\/)content\.xml$/i)[0];
 
   if (hasEntry("word/document.xml")) {
-    await renderDocx(panel, arrayBuffer, fit, docxOptions);
+    await renderDocx(panel, arrayBuffer, fit, options.docx);
     return true;
   }
 
@@ -8442,7 +8515,7 @@ async function renderPackagedOfficePreview(
   }
 
   if (hasEntry("ppt/presentation.xml")) {
-    await renderPptx(panel, arrayBuffer);
+    await renderPptx(panel, arrayBuffer, options.pptx);
     return true;
   }
 
@@ -8695,10 +8768,7 @@ function renderOpenDocumentPresentation(
   }
 }
 
-async function inspectPptxPresentation(zip: JSZip): Promise<PresentationInsight> {
-  const slideEntries = Object.values(zip.files)
-    .filter((entry) => !entry.dir && /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
-    .sort((a, b) => slideNumberFromPath(a.name) - slideNumberFromPath(b.name));
+async function inspectPptxPresentation(zip: JSZip, slideEntries: JSZip.JSZipObject[]): Promise<PresentationInsight> {
 
   const slides: PresentationSlideInsight[] = [];
   let imageCount = 0;
