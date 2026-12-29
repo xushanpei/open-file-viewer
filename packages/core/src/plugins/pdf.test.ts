@@ -43,6 +43,175 @@ describe("pdfPlugin", () => {
     viewer.destroy();
   });
 
+  it("renders PDF link rectangles in viewport coordinates without covering the rest of the text", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock({ textItems: [{ str: "Docs", width: 40, transform: [1, 0, 0, 10, 0, 0] }] });
+    const convert = vi.fn(() => [18, 20, 3, -1]);
+    page.getViewport.mockReturnValue({ width: 20, height: 30, transform: [0, 1, -1, 0, 20, 0], convertToViewportRectangle: convert });
+    const link = { subtype: "Link", rect: [0, 2, 10, 17], url: "https://example.org/docs" };
+    page.getAnnotations = vi.fn(async () => [
+      link, { ...link, url: "javascript:void(0)" }, { ...link, url: "file:///example" },
+      { ...link, url: undefined, unsafeUrl: link.url }, { ...link, subtype: "Text" },
+      { ...link, annotationFlags: 32 }, { ...link, rect: [0, 0, NaN, 10] }
+    ]);
+    const pdfjs = createPdfJsMock({ page, numPages: 1 });
+    const viewer = createViewer({
+      container, file: new Blob(["pdf"]), fileName: "links.pdf", plugins: [pdfPlugin({ pdfjs })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer span")));
+    const links = container.querySelectorAll<HTMLAnchorElement>("a.ofv-pdf-page-link");
+    expect(links).toHaveLength(1);
+    expect(links[0].href).toBe(link.url);
+    expect(links[0].target).toBe("_blank");
+    expect(links[0].rel).toContain("noopener");
+    expect(links[0].rel).toContain("noreferrer");
+    expect(convert).toHaveBeenCalledWith(link.rect);
+    expect(links[0].style).toMatchObject({ left: "3px", top: "0px", width: "15px", height: "20px" });
+    expect(container.querySelector(".ofv-pdf-text-layer")?.textContent).toBe("Docs");
+    viewer.destroy();
+  });
+
+  it("navigates to explicit and named PDF destinations without leaving the viewer", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock();
+    const viewport = page.getViewport({ scale: 1 });
+    page.getViewport.mockReturnValue({ ...viewport, convertToViewportRectangle: () => [1, 2, 15, 18] });
+    page.getAnnotations = async () => [[1, { name: "Fit" }], "chapter", "missing", [17]].map((dest) => ({
+      subtype: "Link", rect: [1, 2, 15, 18], dest
+    }));
+    const pdfjs = createPdfJsMock({ page, numPages: 3 });
+    const doc = await pdfjs.getDocument().promise;
+    doc.getDestination = vi.fn(async (name: string) => name === "chapter" ? [{ num: 8, gen: 0 }, { name: "Fit" }] : null);
+    doc.getPageIndex = vi.fn(async () => 2);
+    pdfjs.getDocument.mockReturnValue({ promise: Promise.resolve(doc) });
+    const viewer = createViewer({
+      container, file: new Blob(["pdf"]), fileName: "links.pdf", plugins: [pdfPlugin({ pdfjs })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer")));
+    const input = container.querySelector<HTMLInputElement>(".ofv-pdf-page-navigator input")!;
+    const links = container.querySelector(".ofv-pdf-page-wrapper")!.querySelectorAll<HTMLElement>(".ofv-pdf-page-link");
+    expect(links).toHaveLength(2);
+    expect(links[0].getAttribute("aria-label")).toContain("2");
+    expect(links[1].getAttribute("aria-label")).toContain("3");
+    const scroller = container.querySelector<HTMLElement>(".ofv-pdf-pages")!;
+    const wrappers = container.querySelectorAll<HTMLElement>(".ofv-pdf-page-wrapper");
+    Object.defineProperties(scroller, {
+      clientHeight: { value: 300 },
+      scrollHeight: { value: 1500, configurable: true }
+    });
+    scroller.scrollTop = 40;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 120, 600, 300));
+    vi.spyOn(wrappers[1], "getBoundingClientRect").mockReturnValue(new DOMRect(0, 496, 540, 360));
+    scroller.scrollTo = vi.fn();
+    wrappers[1].scrollIntoView = vi.fn();
+    wrappers[2].scrollIntoView = vi.fn();
+    links[0].click();
+    await waitFor(() => input.value === "2");
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 400, behavior: "smooth" });
+    expect(wrappers[1].scrollIntoView).not.toHaveBeenCalled();
+    Object.defineProperty(scroller, "scrollHeight", { value: 300 });
+    links[1].click();
+    await waitFor(() => input.value === "3");
+    expect(wrappers[2].scrollIntoView).toHaveBeenCalledWith({ block: "start", inline: "nearest" });
+    expect(doc.getPageIndex).toHaveBeenCalledWith({ num: 8, gen: 0 });
+    links[0].click();
+    expect(input.value).toBe("2");
+    viewer.destroy();
+  });
+
+  it("keeps the PDF canvas if annotation loading fails", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock();
+    page.getViewport.mockReturnValue({ ...page.getViewport({ scale: 1 }), convertToViewportRectangle: vi.fn() });
+    page.getAnnotations = vi.fn(async () => { throw new Error("Bad annotations"); });
+    const viewer = createViewer({
+      container, file: new Blob(["pdf"]), fileName: "bad-links.pdf",
+      plugins: [pdfPlugin({ pdfjs: createPdfJsMock({ page, numPages: 1 }) })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer")));
+    expect(page.getAnnotations).toHaveBeenCalled();
+    expect(container.querySelector(".ofv-pdf-error")).toBeNull();
+    expect(container.querySelector("canvas")).not.toBeNull();
+    viewer.destroy();
+  });
+
+  it("discards PDF links that arrive after the preview was destroyed", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock();
+    page.getViewport.mockReturnValue({ ...page.getViewport({ scale: 1 }), convertToViewportRectangle: () => [1, 2, 15, 18] });
+    let finish!: (value: unknown[]) => void;
+    const pending = new Promise<unknown[]>((resolve) => { finish = resolve; });
+    page.getAnnotations = vi.fn(() => pending);
+    const viewer = createViewer({
+      container, file: new Blob(["pdf"]), fileName: "links.pdf",
+      plugins: [pdfPlugin({ pdfjs: createPdfJsMock({ page, numPages: 1 }) })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer")));
+    const wrapper = container.querySelector(".ofv-pdf-page-wrapper")!;
+    expect(page.getAnnotations).toHaveBeenCalled();
+    viewer.destroy();
+    finish([{ subtype: "Link", rect: [1, 2, 15, 18], url: "https://example.org/docs" }]);
+    await pending;
+    expect(wrapper.querySelector(".ofv-pdf-page-link")).toBeNull();
+  });
+
+  it("keeps text between the lines of a QuadPoints PDF link selectable", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock();
+    page.getViewport.mockReturnValue({
+      width: 200, height: 200, transform: [1, 0, 0, -1, 0, 200],
+      convertToViewportRectangle: ([l, b, r, t]: number[]) => [l, 200 - b, r, 200 - t]
+    });
+    page.getAnnotations = async () => [{
+      subtype: "Link", rect: [10, 120, 190, 160], url: "https://example.org/",
+      quadPoints: new Float32Array([120, 160, 190, 160, 120, 150, 190, 150, 10, 130, 50, 130, 10, 120, 50, 120])
+    }];
+    const viewer = createViewer({
+      container, file: new Blob(["pdf"]), fileName: "multiline.pdf",
+      plugins: [pdfPlugin({ pdfjs: createPdfJsMock({ page, numPages: 1 }) })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer")));
+    const links = container.querySelectorAll<HTMLAnchorElement>("a.ofv-pdf-page-link");
+    expect(links).toHaveLength(2);
+    expect(links[0].style).toMatchObject({ left: "120px", top: "40px", width: "70px", height: "10px" });
+    expect(links[1].style).toMatchObject({ left: "10px", top: "70px", width: "40px", height: "10px" });
+    expect(links[0].tabIndex).toBe(0);
+    expect(links[1].tabIndex).toBe(-1);
+    viewer.destroy();
+  });
+
+  it("keeps later PDF links usable while a named destination is pending and preserves tab order", async () => {
+    const container = createSizedContainer();
+    const page = createPdfPageMock();
+    page.getViewport.mockReturnValue({
+      width: 200, height: 200, transform: [1, 0, 0, -1, 0, 200],
+      convertToViewportRectangle: (rect: number[]) => rect
+    });
+    page.getAnnotations = async () => [
+      { subtype: "Link", rect: [10, 10, 35, 20], dest: "slow", contentsObj: { str: "Slow" } },
+      { subtype: "Link", rect: [10, 30, 35, 40], url: "https://example.org/" },
+      { subtype: "Link", rect: [10, 50, 35, 60], dest: [0], contentsObj: { str: "Fast" } }
+    ];
+    const pdfjs = createPdfJsMock({ page, numPages: 1 });
+    const doc = await pdfjs.getDocument().promise;
+    let finish!: (value: number[]) => void;
+    const pending = new Promise<number[]>((resolve) => { finish = resolve; });
+    doc.getDestination = () => pending;
+    pdfjs.getDocument.mockReturnValue({ promise: Promise.resolve(doc) });
+    const viewer = createViewer({ container, file: new Blob(["pdf"]), fileName: "slow.pdf", plugins: [pdfPlugin({ pdfjs })] });
+    try {
+      await waitFor(() => Boolean(container.querySelector(".ofv-pdf-text-layer")));
+      const labels = () => Array.from(container.querySelectorAll(".ofv-pdf-page-link"), (link) => link.getAttribute("aria-label"));
+      expect(labels()).toEqual(["https://example.org/", "Fast"]);
+      finish([0]);
+      await waitFor(() => labels().length === 3);
+      expect(labels()).toEqual(["Slow", "https://example.org/", "Fast"]);
+    } finally {
+      finish([0]);
+      viewer.destroy();
+    }
+  });
+
   it("renders PDF pages at a sharp backing resolution on 1x displays", async () => {
     vi.stubGlobal("IntersectionObserver", undefined);
     vi.stubGlobal("devicePixelRatio", 1);

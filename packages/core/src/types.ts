@@ -207,6 +207,7 @@ export interface PreviewMessages {
   pdfPreviousPage: string;
   pdfNextPage: string;
   pdfPageInput: string;
+  pdfInternalLink?: string;
   pdfPagePosition: string;
   pdfPageLabel: string;
   pdfSummaryPages: string;
