@@ -3270,6 +3270,160 @@ describe("officePlugin", () => {
     expect(pages[1]).not.toContain("南京云帐房");
   });
 
+  const vmlLine = '<v:line from="0,0" to="72pt,0" strokecolor="#cc0022" strokeweight="2pt"/>';
+  const vmlStar = '<v:shape style="width:24pt;height:24pt" coordsize="100,100" fillcolor="#bb1133" ' +
+    'path="m50,0l61,36,98,36,68,58,79,94,50,72,21,94,32,58,2,36,39,36xe"/>';
+
+  async function renderVmlParagraphs(paragraphs: string[], missing = false, part = "word/document.xml"): Promise<Element> {
+    const zip = new JSZip();
+    zip.file("_rels/.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+        Target="word/document.xml"/>
+    </Relationships>`);
+    zip.file(part, `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+      xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+      xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>${paragraphs.join("")}</w:body>
+    </w:document>`);
+    const docx = await vi.importActual<typeof import("docx-preview")>("docx-preview");
+    renderDocxAsync.mockImplementationOnce(async (data, body, styles, options) => {
+      await docx.renderAsync(data, body, styles, options as Partial<import("docx-preview").Options>);
+      // jsdom has no SVG layout. Simulate the renderer measuring a zero-height viewport.
+      for (const child of body.querySelectorAll("svg > *")) {
+        Object.defineProperty(child, "getBBox", { value: () => ({ x: 0, y: 0, width: 96, height: 0 }) });
+      }
+      if (missing) {
+        body.querySelector("article > p:last-child")?.remove();
+      }
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    createViewer({
+      container,
+      file: await zip.generateAsync({ type: "blob" }),
+      fileName: "vml.docx",
+      plugins: [officePlugin()]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-docx-page-frame")));
+    return container.querySelector(".ofv-docx-document")!;
+  }
+
+  it.each([false, true])("repairs direct DOCX VML drawings only when paragraphs line up (missing: %s)", async (missing) => {
+    const line = vmlLine;
+    const star = vmlStar;
+    const drawings = [
+      line,
+      '<v:line from="0,0" to="72pt,0"><v:stroke color="#cc0022" weight="2pt"/></v:line>',
+      star,
+      `<v:group>${star}</v:group>`,
+      star.replace("m50,0l", "m50,0c"),
+      star.replace("61,36", "61,136"),
+      star.replace("61,36", "61"),
+      star.replace("#bb1133", "red"),
+      star.replace("<v:shape", '<v:shape type="#_x0000_t12"'),
+      star.replace("width:", "position:absolute;width:"),
+      star.replace("<v:shape", '<v:shape r:id="rId2"'),
+      line.replace("72pt,0", "72pt,1pt"),
+      line.replace('strokeweight="2pt"', 'strokeweight="0pt"'),
+      line.replace("<v:line", '<v:line href="#elsewhere"'),
+      line.replace("<v:line", '<v:line stroked="f"'),
+      line + star,
+      '<v:rect style="width:8pt;height:8pt" fillcolor="#ababab"/>'
+    ];
+    const paragraphs = drawings.map((d) => `<w:p><w:r><w:pict>${d}</w:pict></w:r></w:p>`);
+    paragraphs.push(`<w:p><w:r><w:pict r:id="rId2">${star}</w:pict></w:r></w:p>`);
+    const pages = await renderVmlParagraphs(paragraphs, missing);
+    expect(pages.querySelectorAll("article > p")).toHaveLength(paragraphs.length - Number(missing));
+    expect(pages.querySelectorAll("polygon")).toHaveLength(missing ? 0 : 1);
+    expect(pages.querySelectorAll('line[y1="1pt"]')).toHaveLength(missing ? 0 : 2);
+    if (!missing) {
+      for (const element of pages.querySelectorAll("line[y1='1pt']")) {
+        expect(element.getAttribute("stroke")).toBe("#cc0022");
+        expect(element.getAttribute("stroke-width")).toBe("2pt");
+        expect(element.getAttribute("y2")).toBe("1pt");
+        expect(element.closest("svg")?.style.height).toBe("2pt");
+      }
+      const polygon = pages.querySelector("polygon")!;
+      expect(polygon.closest("svg")?.getAttribute("viewBox")).toBe("0 0 100 100");
+      expect(polygon.getAttribute("points")).toBe("50 0 61 36 98 36 68 58 79 94 50 72 21 94 32 58 2 36 39 36");
+      expect(pages.querySelector("rect")?.getAttribute("fill")).toBe("#ababab");
+    }
+  });
+
+  it("repairs VML with local declarations or a single Word drawing fallback", async () => {
+    const fallback = (content: string, choice = "<w:drawing/>") =>
+      `<mc:AlternateContent><mc:Choice Requires="wps">${choice}</mc:Choice>` +
+      `<mc:Fallback>${content}</mc:Fallback></mc:AlternateContent>`;
+    const local = 'xmlns:v="urn:schemas-microsoft-com:vml"';
+    const star = `<w:pict>${vmlStar}</w:pict>`;
+    const line = `<w:pict>${vmlLine}</w:pict>`;
+    const runs = [
+      fallback(line),
+      fallback(`<w:pict ${local}>${vmlStar}</w:pict>`),
+      line.replace("<v:line", `<v:line ${local}`),
+      star.replace("<v:shape", `<v:shape ${local}`),
+      fallback(star, line),
+      fallback(star + line),
+      fallback(star.replace("<w:pict", '<w:pict r:id="rId2"')),
+      fallback(line).replace('Requires="wps"', 'Requires="other"'),
+      fallback(`<w:pict><v:group>${vmlStar}</v:group></w:pict>`),
+      fallback(star).replace("<mc:Fallback", '<mc:Fallback r:id="rId2"')
+    ];
+    const pages = await renderVmlParagraphs(runs.map((item) => `<w:p><w:r>${item}</w:r></w:p>`));
+    const results = Array.from(pages.querySelectorAll("article > p"));
+    expect(results.map((p) => p.querySelector("polygon, line[y1='1pt']")?.localName || "-")).toEqual([
+      "line", "polygon", "line", "polygon", "-", "-", "-", "-", "-", "-"
+    ]);
+  });
+
+  it.each(["word/document.xml", "word\\document.xml"])("keeps a VML divider after sanitizing %s", async (part) => {
+    const position = "position:absolute;left:0;text-align:left";
+    const line = (start: string, end: string) =>
+      `<v:line style="${position};z-index:1" from="${start},12pt" to="${end},12pt" ` +
+      'strokecolor="red" strokeweight="2pt"/>';
+    const divider = `<v:shapetype id="box" o:spt="202"/>
+      <v:shape type="#box" o:spid="_x0000_s1" filled="f" stroked="f"
+        style="${position};margin-left:78pt;margin-top:0;width:24pt;height:24pt;z-index:2">
+        <v:textbox><w:txbxContent><w:p>
+          <w:pPr><w:jc w:val="center"/></w:pPr>
+          <w:r><w:rPr><w:color w:val="FF0000"/><w:sz w:val="48"/></w:rPr><w:t>★</w:t></w:r>
+        </w:p></w:txbxContent></v:textbox>
+      </v:shape>${line("0", "70pt")}${line("110pt", "180pt")}`;
+    const drawings = [
+      divider,
+      divider.replace("180pt,12pt", "180pt,15pt"),
+      divider.replace("110pt,12pt", "99pt,12pt"),
+      divider.replace("★", "ordinary text"),
+      divider.replace('filled="f"', 'filled="t"'),
+      divider.replace("red", "url(#paint)"),
+      divider.replace("<v:line", '<v:line r:id="rId2"'),
+      divider.replace("<v:textbox", '<v:textbox r:id="rId2"'),
+      divider.replace("<w:rPr>", "<w:rPr><w:vanish/>"),
+      divider.replace("<w:r>", "<w:hyperlink><w:r>").replace("</w:r>", "</w:r></w:hyperlink>"),
+      divider.replace("78pt", "7 8pt"),
+      divider.replace("margin-top:0", "margin-top:12pt"),
+      divider.replace("position:absolute", "position:relative")
+    ];
+    const pages = await renderVmlParagraphs(
+      drawings.map((drawing) => `<w:p><w:r><w:pict>${drawing}</w:pict></w:r></w:p>`), false, part
+    );
+    const svg = pages.querySelector<SVGSVGElement>("article > p:first-child svg")!;
+    expect(pages.querySelectorAll("svg[viewBox]")).toHaveLength(1);
+    expect(svg.getAttribute("viewBox")).toBe("0 0 180 24");
+    expect(svg.style.display).toBe("inline-block");
+    expect(svg.querySelectorAll('line[stroke="red"][stroke-width="2"][y1="12"][y2="12"]')).toHaveLength(2);
+    expect(svg.querySelector('line[x1="110"][x2="180"]')).not.toBeNull();
+    const glyph = svg.querySelector("text")!;
+    expect(glyph.textContent).toBe("★");
+    expect(glyph.getAttribute("x")).toBe("90");
+    expect(glyph.getAttribute("y")).toBe("12");
+    expect(glyph.getAttribute("fill")).toBe("#FF0000");
+    expect(glyph.style.getPropertyValue("dominant-baseline")).toBe("central");
+    expect(svg.querySelector("foreignObject, image, script")).toBeNull();
+  });
+
   it("repairs DOCX floating pictures and shape fills emitted by the layout renderer", async () => {
     const container = document.createElement("div");
     document.body.append(container);
