@@ -1101,6 +1101,8 @@ function renderDrawio(panel: HTMLElement, text: string): void {
   }
 }
 
+type DrawioPoint = { x: number; y: number };
+
 type DrawioShape = {
   id: string;
   value: string;
@@ -1113,11 +1115,15 @@ type DrawioShape = {
   height: number;
   source?: string;
   target?: string;
-  points?: Array<{ x: number; y: number }>;
+  points?: DrawioPoint[];
 };
 
 function extractDrawioDiagrams(text: string): string[] {
-  const matches = [...text.matchAll(/<diagram[^>]*>([\s\S]*?)<\/diagram>/g)].map((match) => decodeDrawioDiagram(match[1] || ""));
+  // Limit the expanded bytes across all compressed pages, including malformed ones.
+  const budget = { remaining: 64 * 1024 * 1024 };
+  const matches = [...text.matchAll(/<diagram\b[^>]*>([\s\S]*?)<\/diagram>/g)].map((match) =>
+    decodeDrawioDiagram(match[1] || "", budget)
+  );
   if (matches.length > 0) {
     return matches;
   }
@@ -1129,16 +1135,20 @@ function parseDrawioShapes(xml: string): DrawioShape[] {
   if (doc.querySelector("parsererror")) {
     return [];
   }
-  return Array.from(doc.querySelectorAll("mxCell")).flatMap((cell) => {
+  const vertices = new Map<string, DrawioShape>();
+  const edges: Array<[DrawioShape, Element | undefined]> = [];
+  const shapes = Array.from(doc.querySelectorAll("mxCell")).flatMap((cell) => {
     const geometry = Array.from(cell.children).find((child) => child.localName === "mxGeometry");
     const vertex = cell.getAttribute("vertex") === "1";
     const edge = cell.getAttribute("edge") === "1";
     if (!vertex && !edge) {
       return [];
     }
+    const wrapper = cell.parentElement;
+    const object = wrapper?.matches("object, UserObject") ? wrapper : undefined;
     const shape: DrawioShape = {
-      id: cell.getAttribute("id") || "",
-      value: decodeXmlText(cell.getAttribute("value") || ""),
+      id: cell.getAttribute("id") || object?.getAttribute("id") || "",
+      value: decodeXmlText(cell.getAttribute("value") || object?.getAttribute("label") || ""),
       style: parseDrawioStyle(cell.getAttribute("style") || ""),
       vertex,
       edge,
@@ -1149,24 +1159,101 @@ function parseDrawioShapes(xml: string): DrawioShape[] {
       source: cell.getAttribute("source") || undefined,
       target: cell.getAttribute("target") || undefined
     };
+    if ([shape.x, shape.y, shape.width, shape.height].some((value) => Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
+      return [];
+    }
 
-    if (edge && geometry) {
-      const points = Array.from(geometry.children)
-        .filter((child) => child.localName === "mxPoint")
-        .map((point) => ({
-          x: finiteNumber(point.getAttribute("x"), 0),
-          y: finiteNumber(point.getAttribute("y"), 0)
-        }));
-      if (points.length >= 2) {
-        shape.x = points[0].x;
-        shape.y = points[0].y;
-        shape.width = points[points.length - 1].x - points[0].x;
-        shape.height = points[points.length - 1].y - points[0].y;
-        shape.points = points;
-      }
+    if (edge) {
+      edges.push([shape, geometry]);
+    } else if (shape.id) {
+      vertices.set(shape.id, shape);
     }
     return [shape];
   });
+
+  // Edges can precede either terminal in the diagram.
+  for (const [edge, geometry] of edges) {
+    const points = drawioEdgePoints(edge, geometry, vertices).filter((point, index, path) =>
+      !index || point.x !== path[index - 1].x || point.y !== path[index - 1].y
+    );
+    if (points.length < 2) {
+      continue;
+    }
+    edge.points = points;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const point of points) {
+      minX = Math.min(minX, point.x);
+      minY = Math.min(minY, point.y);
+      maxX = Math.max(maxX, point.x);
+      maxY = Math.max(maxY, point.y);
+    }
+    edge.x = minX;
+    edge.y = minY;
+    edge.width = maxX - minX;
+    edge.height = maxY - minY;
+  }
+  return shapes.filter((shape) => !shape.edge || shape.points);
+}
+
+function drawioEdgePoints(edge: DrawioShape, geometry: Element | undefined, vertices: Map<string, DrawioShape>): DrawioPoint[] {
+  let start: DrawioPoint | undefined;
+  let end: DrawioPoint | undefined;
+  const bends: DrawioPoint[] = [];
+  let plainPoints = true;
+  for (const node of geometry?.querySelectorAll(':scope > mxPoint, :scope > Array[as="points"] > mxPoint') || []) {
+    const role = node.getAttribute("as");
+    const point = { x: Number(node.getAttribute("x")), y: Number(node.getAttribute("y")) };
+    if (!(Math.abs(point.x) <= Number.MAX_SAFE_INTEGER && Math.abs(point.y) <= Number.MAX_SAFE_INTEGER)) continue;
+    if (role === "sourcePoint") {
+      start = point;
+    } else if (role === "targetPoint") {
+      end = point;
+    } else if (role !== "offset") {
+      if (role || node.parentElement !== geometry) plainPoints = false;
+      bends.push(point);
+    }
+  }
+  if (plainPoints && bends.length >= 2 && !start && !end) {
+    return bends;
+  }
+  const source = vertices.get(edge.source || "");
+  const target = vertices.get(edge.target || "");
+  start ??= source && drawioAnchor(source, edge.style, "exit");
+  end ??= target && drawioAnchor(target, edge.style, "entry");
+  const from = start || (source && drawioCenter(source));
+  const to = end || (target && drawioCenter(target));
+  if (!from || !to) {
+    return [];
+  }
+  return [
+    start || drawioTerminal(source!, bends[0] || to),
+    ...bends,
+    end || drawioTerminal(target!, bends[bends.length - 1] || from)
+  ];
+}
+
+function drawioCenter(shape: DrawioShape): DrawioPoint {
+  return { x: shape.x + shape.width / 2, y: shape.y + shape.height / 2 };
+}
+
+function drawioAnchor(shape: DrawioShape, style: Record<string, string>, side: "exit" | "entry"): DrawioPoint | undefined {
+  const x = Number(style[side + "X"]?.trim() || NaN);
+  const y = Number(style[side + "Y"]?.trim() || NaN);
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+    return { x: shape.x + x * shape.width, y: shape.y + y * shape.height };
+  }
+  return undefined;
+}
+
+function drawioTerminal(shape: DrawioShape, toward: DrawioPoint): DrawioPoint {
+  const center = drawioCenter(shape);
+  const dx = toward.x - center.x;
+  const dy = toward.y - center.y;
+  const rx = Math.abs(2 * dx / shape.width);
+  const ry = Math.abs(2 * dy / shape.height);
+  const name = drawioShapeName(shape.style);
+  const scale = name === "ellipse" ? Math.hypot(rx, ry) : (name === "rhombus" || name === "diamond") ? rx + ry : Math.max(rx, ry);
+  return scale ? { x: center.x + dx / scale, y: center.y + dy / scale } : center;
 }
 
 function parseDrawioStyle(style: string): Record<string, string> {
@@ -1210,10 +1297,10 @@ function renderDrawioShape(svg: SVGSVGElement, shape: DrawioShape): void {
   const transform = drawioTransform(shape);
 
   if (shape.edge) {
-    const points = shape.points || [
-      { x: shape.x, y: shape.y },
-      { x: shape.x + shape.width, y: shape.y + shape.height }
-    ];
+    const points = shape.points;
+    if (!points) {
+      return;
+    }
     if (points.length > 2) {
       const polyline = document.createElementNS(SVG_NS, "polyline");
       applySvgAttrs(polyline, {
@@ -1659,12 +1746,21 @@ function renderDrawingParseFallback(panel: HTMLElement, extension: string, text:
   panel.append(section);
 }
 
-function decodeDrawioDiagram(value: string): string {
+function decodeDrawioDiagram(value: string, budget: { remaining: number }): string {
+  if (value.trimStart().startsWith("<")) return value;
   try {
-    const decoded = decodeURIComponent(escape(atob(value)));
-    return pako.inflateRaw(Uint8Array.from(decoded, (char) => char.charCodeAt(0)), {
-      to: "string"
-    }) as string;
+    // draw.io writes base64(raw DEFLATE(encodeURIComponent(xml))). Compressed bytes are not UTF-8.
+    const data = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+    const decoder = new pako.Inflate({ raw: true });
+    const append = decoder.onData.bind(decoder);
+    decoder.onData = (chunk) => {
+      budget.remaining -= chunk.byteLength;
+      if (budget.remaining < 0) throw new Error("Draw.io data is too large");
+      append(chunk);
+    };
+    if (!decoder.push(data, true) || decoder.err || !decoder.result) return value;
+    const xml = typeof decoder.result === "string" ? decoder.result : new TextDecoder().decode(decoder.result);
+    return xml.trimStart().startsWith("<") ? xml : decodeURIComponent(xml);
   } catch {
     return value;
   }
