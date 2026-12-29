@@ -2519,6 +2519,83 @@ describe("officePlugin", () => {
     expect((firstPart?.querySelectorAll("br").length || 0) + (continuation?.querySelectorAll("br").length || 0)).toBe(1);
   });
 
+  it.each([
+    { name: "repeats merged leading rows only", flags: ["", "1", "0", "true"], intro: 30, merge: true, pages: ["012", "0134", "0156", "017"] },
+    { name: "paginates a standalone table", flags: ["on"], intro: 0, pages: ["0123", "0456", "07"] },
+    { name: "keeps a header with its first body row", flags: ["true"], intro: 150, pages: ["", "0123", "0456", "07"] },
+    { name: "ignores a disabled first row", flags: ["false", "1"], intro: 30, pages: ["012", "3456", "7"] },
+    { name: "does not clone a merge into the body", flags: [""], intro: 30, merge: true, pages: ["012", "3456", "7"] },
+    { name: "makes progress when only headers fit", flags: ["", "", "", ""], intro: 0, pages: ["0123", "4567"] },
+    { name: "does not loop on an oversized header", flags: ["1"], intro: 0, tall: "0", pages: ["0", "1234", "567"] },
+    { name: "resumes repeating after a tall body row", flags: ["1"], intro: 0, tall: "4", pages: ["0123", "4", "0567"] },
+    { name: "does not leave a header-only page at the end", flags: ["1"], intro: 0, tall: "7", pages: ["0123", "0456", "7"] }
+  ])("DOCX table headers: $name", async ({ flags, intro, merge, tall, pages }) => {
+    // Render the actual OOXML. docx-preview does not retain w:tblHeader in its HTML.
+    const docx = await vi.importActual<typeof import("docx-preview")>("docx-preview");
+    renderDocxAsync.mockImplementationOnce(async (data, container, styles, options) => {
+      await docx.renderAsync(data, container, styles, options as Partial<import("docx-preview").Options>);
+      const firstRow = container.querySelector("table tr")!;
+      firstRow.id = "header-row";
+      firstRow.querySelector("td")!.id = "header-cell";
+    });
+    const zip = new JSZip();
+    zip.file("[Content_Types].xml", `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+    </Types>`);
+    zip.file("_rels/.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`);
+    const rows = Array.from({ length: 8 }, (_, index) => {
+      const flag = flags[index];
+      const header = flag === undefined ? "" : flag === "" ? "<w:tblHeader/>" : `<w:tblHeader w:val="${flag}"/>`;
+      const span = merge && index < 2 ? `<w:vMerge w:val="${index ? "continue" : "restart"}"/>` : "";
+      return `<w:tr><w:trPr>${header}</w:trPr>
+        <w:tc><w:tcPr>${span}</w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>${index}</w:t></w:r></w:p></w:tc>
+      </w:tr>`;
+    });
+    zip.file("word/document.xml", `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      ${intro ? "<w:p><w:r><w:t>Intro</w:t></w:r></w:p>" : ""}
+      <w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>${rows.join("")}</w:tbl>
+      <w:sectPr><w:pgSz w:w="9000" w:h="4200"/><w:pgMar w:top="300" w:left="300" w:bottom="300" w:right="300"/></w:sectPr>
+    </w:body></w:document>`);
+
+    // The page fits four 60px rows without introductory text. Recompute after each split.
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this instanceof HTMLTableElement || this instanceof HTMLTableRowElement) {
+        const table = this.closest("table")!;
+        const top = 20 + (table.previousElementSibling ? intro : 0);
+        const heights = Array.from(table.rows, (row) => row.textContent === tall ? (tall === "0" ? 270 : 210) : 60);
+        const sum = (a: number, b: number) => a + b;
+        return this instanceof HTMLTableRowElement
+          ? new DOMRect(20, top + heights.slice(0, this.rowIndex).reduce(sum, 0), 560, heights[this.rowIndex])
+          : new DOMRect(20, top, 560, heights.reduce(sum, 0));
+      }
+      return originalRect.call(this);
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    createViewer({
+      container,
+      file: await zip.generateAsync({ type: "blob", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }),
+      fileName: "table-headers.docx",
+      plugins: [officePlugin()]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-docx-page-frame")));
+    const sections = Array.from(container.querySelectorAll("section.ofv-docx"));
+    expect(sections.map((page) => page.querySelector("article table")?.textContent || "")).toEqual(pages);
+    expect(container.querySelectorAll("#header-row")).toHaveLength(1);
+    expect(container.querySelectorAll("#header-cell")).toHaveLength(1);
+    for (const table of container.querySelectorAll<HTMLTableElement>("article table")) {
+      expect(table.querySelectorAll(":scope > colgroup")).toHaveLength(1);
+      if (merge && flags.length > 1) {
+        expect(table.rows[0]?.cells[0]?.rowSpan).toBe(2);
+      }
+    }
+  });
+
   it("splits overflowing DOCX tables between complete rowspan groups without adding a blank page", async () => {
     renderDocxAsync.mockImplementationOnce(async (_data: unknown, bodyContainer: HTMLElement) => {
       const wrapper = document.createElement("div");
