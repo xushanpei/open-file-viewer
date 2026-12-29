@@ -3,7 +3,7 @@ import DOMPurify from "dompurify";
 import * as docxPreview from "docx-preview";
 import type { WorkBook } from "xlsx";
 import { formatPreviewMessage } from "../messages";
-import type { PreviewCommand, PreviewContext, PreviewFit, PreviewInstance, PreviewMessages, PreviewPlugin } from "../types";
+import type { OfficeSheetCell, PreviewCommand, PreviewContext, PreviewFit, PreviewInstance, PreviewMessages, PreviewPlugin } from "../types";
 import {
   createPanel,
   createSection,
@@ -165,6 +165,11 @@ export type OfficeConversionResult =
 
 export interface OfficePluginOptions {
   convert?: (ctx: OfficeConversionContext) => Promise<OfficeConversionResult | null | undefined> | OfficeConversionResult | null | undefined;
+  /** Opt in to selection within the currently displayed sheet window. */
+  sheet?: {
+    onCellClick?: (cell: OfficeSheetCell) => void;
+    onCellRangeSelect?: (cells: OfficeSheetCell[]) => void;
+  };
   /**
    * Convert a remote Office URL before the browser downloads the original file.
    * Returning null falls back to the built-in browser renderer.
@@ -280,10 +285,13 @@ export function officePlugin(options: OfficePluginOptions = {}): PreviewPlugin {
         renderUnsupportedOffice(panel, extension || ctx.file.extension || "office", ctx.options.messages);
       }
 
+      const selection = options.sheet ? installSheetSelection(panel, options.sheet) : undefined;
       const controller = createOfficeZoomController(panel, ctx, options.maxZoom);
       ctx.toolbar?.refreshCommandSupport();
 
       return {
+        selectCell: selection?.selectCell,
+        getSelectedCells: selection?.getSelectedCells,
         goToPage(page) {
           return (
             delegatedInstance?.goToPage?.(page) ||
@@ -307,6 +315,7 @@ export function officePlugin(options: OfficePluginOptions = {}): PreviewPlugin {
         destroy() {
           delegatedInstance?.destroy();
           controller?.destroy();
+          selection?.dispose();
           disposeDocxFit?.();
           disposeLegacyPresentation?.();
           disposePptx?.();
@@ -4033,6 +4042,141 @@ function renderPlainDocument(panel: HTMLElement, title: string, text: string): v
   pre.textContent = text || "未提取到可展示文本。";
   section.append(pre);
   panel.append(section);
+}
+
+type SheetCell = HTMLTableCellElement;
+
+function installSheetSelection(panel: HTMLElement, options: NonNullable<OfficePluginOptions["sheet"]>) {
+  const sheet = panel.querySelector<HTMLElement>(":scope > .ofv-sheet[role=tabpanel]");
+  if (!sheet) return;
+  const selector = ".ofv-table-scroll th[data-cell], .ofv-table-scroll td[data-cell]";
+  const position = (cell: SheetCell) => decodeSheetCellReference(cell.dataset.cell!)!;
+  const describe = (cell: SheetCell): OfficeSheetCell => ({
+    sheetName: sheet.getAttribute("aria-label") || "",
+    address: cell.dataset.cell!,
+    sourceAddress: cell.dataset.sourceCell || cell.dataset.cell!,
+    text: cell.textContent || ""
+  });
+
+  // The tab panel survives sheet and window changes. Each table owns its own
+  // index and selection, so replacing it releases all references to old cells.
+  const index = (table: HTMLTableElement) => {
+    const grid = new Map<string, SheetCell>();
+    for (const cell of table.querySelectorAll<SheetCell>("th[data-cell], td[data-cell]")) {
+      const { row, column } = position(cell);
+      for (let r = row; r < row + cell.rowSpan; r++) {
+        for (let c = column; c < column + cell.colSpan; c++) grid.set(encodeA1(r, c), cell);
+      }
+    }
+    const selected = new Set<SheetCell>();
+    let anchor: SheetCell | undefined;
+    let current: SheetCell | undefined;
+
+    const select = (cell: SheetCell, extend: boolean, notify: boolean) => {
+      current?.removeAttribute("aria-current");
+      for (const previous of selected) previous.removeAttribute("data-ofv-selected");
+      selected.clear();
+      if (extend && anchor) {
+        const first = position(anchor);
+        const last = position(cell);
+        const bottom = Math.max(first.row + anchor.rowSpan, last.row + cell.rowSpan);
+        const right = Math.max(first.column + anchor.colSpan, last.column + cell.colSpan);
+        for (let r = Math.min(first.row, last.row); r < bottom; r++) {
+          for (let c = Math.min(first.column, last.column); c < right; c++) {
+            const hit = grid.get(encodeA1(r, c));
+            if (hit) selected.add(hit);
+          }
+        }
+      } else {
+        anchor = cell;
+        selected.add(cell);
+      }
+      current = cell;
+      current.setAttribute("aria-current", "true");
+      for (const item of selected) item.setAttribute("data-ofv-selected", "");
+      if (!notify) return;
+      if (extend) options.onCellRangeSelect?.(Array.from(selected, describe));
+      else options.onCellClick?.(describe(cell));
+    };
+    return { grid, selected, select, current: () => current };
+  };
+  const tables = new WeakMap<HTMLTableElement, ReturnType<typeof index>>();
+  const active = () => {
+    const table = sheet.querySelector<HTMLTableElement>(".ofv-table-scroll table");
+    if (!table) return;
+    if (!tables.has(table)) tables.set(table, index(table));
+    return tables.get(table)!;
+  };
+
+  // One tab stop, even for a full 200 by 80 window.
+  const focus = (cell?: SheetCell, preventScroll = false) => {
+    if (!cell) return;
+    cell.tabIndex = -1;
+    cell.focus({ preventScroll });
+  };
+  const click = (event: MouseEvent) => {
+    if (!(event.target instanceof Element) || event.target.closest(".ofv-column-resize-handle")) return;
+    const cell = event.target.closest<SheetCell>(selector);
+    if (!cell || !sheet.contains(cell)) return;
+    focus(cell, true);
+    active()?.select(cell, event.shiftKey, true);
+  };
+  const enter = (event: FocusEvent) => {
+    if (event.relatedTarget instanceof Node && sheet.contains(event.relatedTarget)) return;
+    focus(active()?.current() ?? sheet.querySelector<SheetCell>(selector) ?? undefined, true);
+  };
+  const keydown = (event: KeyboardEvent) => {
+    const cell = event.target;
+    if (!(cell instanceof HTMLTableCellElement) || !cell.matches(selector) ||
+        event.altKey || event.ctrlKey || event.metaKey) return;
+    const state = active();
+    if (!state) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      state.select(cell, event.shiftKey, true);
+      return;
+    }
+    const { row, column } = position(cell);
+    let next: SheetCell | undefined;
+    switch (event.key) {
+      case "ArrowLeft": next = state.grid.get(encodeA1(row, column - 1)); break;
+      case "ArrowRight": next = state.grid.get(encodeA1(row, column + cell.colSpan)); break;
+      case "ArrowUp": next = state.grid.get(encodeA1(row - 1, column)); break;
+      case "ArrowDown": next = state.grid.get(encodeA1(row + cell.rowSpan, column)); break;
+      default: return;
+    }
+    event.preventDefault();
+    if (!next) return;
+    focus(next);
+    if (event.shiftKey) {
+      if (!state.current()) state.select(cell, false, false);
+      state.select(next, true, true);
+    }
+  };
+
+  sheet.tabIndex = 0;
+  sheet.addEventListener("click", click);
+  sheet.addEventListener("focus", enter);
+  sheet.addEventListener("keydown", keydown);
+  return {
+    selectCell(address: string) {
+      const state = active();
+      const ref = decodeSheetCellReference(address);
+      if (!state || !ref) return false;
+      const cell = state.grid.get(encodeA1(ref.row, ref.column));
+      if (!cell) return false;
+      state.select(cell, false, false);
+      return true;
+    },
+    getSelectedCells() {
+      return Array.from(active()?.selected ?? [], describe);
+    },
+    dispose() {
+      sheet.removeEventListener("click", click);
+      sheet.removeEventListener("focus", enter);
+      sheet.removeEventListener("keydown", keydown);
+    }
+  };
 }
 
 async function renderSheet(

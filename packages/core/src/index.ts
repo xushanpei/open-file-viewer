@@ -32,6 +32,7 @@ export { assetPlugin } from "./plugins/asset";
 export { fallbackPlugin } from "./plugins/fallback";
 export type {
   FileViewer,
+  OfficeSheetCell,
   PreviewCommand,
   PreviewContext,
   PreviewFallback,

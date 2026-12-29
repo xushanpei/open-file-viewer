@@ -241,10 +241,23 @@ export interface PreviewContext {
   setError: (error: Error | string) => void;
 }
 
+export interface OfficeSheetCell {
+  sheetName: string;
+  /** A1 address of the visible cell in the current sheet window. */
+  address: string;
+  /** Original anchor when a merged cell starts outside the current window. */
+  sourceAddress: string;
+  /** Formatted display text, not the source formula. */
+  text: string;
+}
+
 export interface PreviewInstance {
   resize?: (size: PreviewSize) => void;
   /** Jump to a 1-based page. Returns false when the rendered preview has no pages. */
   goToPage?: (page: number) => boolean;
+  /** Request a visible cell without firing user input callbacks. */
+  selectCell?: (address: string) => boolean;
+  getSelectedCells?: () => OfficeSheetCell[];
   command?: (command: PreviewCommand) => void | boolean;
   canCommand?: (command: PreviewCommand) => boolean;
   /** Resolve once any lazily rendered content is ready to be captured for printing. */
@@ -267,6 +280,10 @@ export interface FileViewer {
   goTo: (index: number) => Promise<void>;
   /** Jump to a 1-based page in the active preview. */
   goToPage: (page: number) => boolean;
+  /** Select a visible A1 address. Returns false outside an enabled sheet window. */
+  selectCell?: (address: string) => boolean;
+  /** Snapshot of the visible selection, or an empty array outside a sheet. */
+  getSelectedCells?: () => OfficeSheetCell[];
   getCurrentIndex: () => number;
   resize: () => void;
   destroy: () => void;

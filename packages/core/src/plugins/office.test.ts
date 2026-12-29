@@ -411,6 +411,161 @@ describe("officePlugin", () => {
     delete (globalThis as { __OFV_PPTX_RENDER_TIMEOUT_MS__?: number }).__OFV_PPTX_RENDER_TIMEOUT_MS__;
   });
 
+  it("selects sheet cells by address without treating column resize handles as cells", async () => {
+    const xlsx = await import("xlsx");
+    const workbook = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(workbook, xlsx.utils.aoa_to_sheet([["Name", "Cost"], ["Desk", 42]]), "Budget");
+    xlsx.utils.book_append_sheet(workbook, xlsx.utils.aoa_to_sheet([["Date"], ["Monday"]]), "Delivery");
+    const container = document.createElement("div");
+    document.body.append(container);
+    const onCellClick = vi.fn();
+    const viewer = createViewer({
+      container,
+      file: xlsx.write(workbook, { type: "array", bookType: "xlsx" }),
+      fileName: "report.xlsx",
+      plugins: [officePlugin({ sheet: { onCellClick } })]
+    });
+    await waitFor(() => Boolean(container.querySelector("td[data-cell='B2']")));
+    const sheet = container.querySelector<HTMLElement>(".ofv-sheet")!;
+    const header = sheet.querySelector<HTMLElement>("th[data-cell='A1']")!;
+    header.querySelector<HTMLElement>(".ofv-column-resize-handle")!.click();
+    expect(onCellClick).not.toHaveBeenCalled();
+    header.click();
+    expect(onCellClick).toHaveBeenLastCalledWith({ sheetName: "Budget", address: "A1", sourceAddress: "A1", text: "Name" });
+    const cell = sheet.querySelector<HTMLElement>("td[data-cell='B2']")!;
+    const span = document.createElement("span");
+    span.textContent = cell.textContent;
+    cell.replaceChildren(span);
+    span.click();
+    expect(document.activeElement).toBe(cell);
+    expect(onCellClick).toHaveBeenLastCalledWith({ sheetName: "Budget", address: "B2", sourceAddress: "B2", text: "42" });
+    expect(header.hasAttribute("aria-current")).toBe(false);
+    expect(cell.getAttribute("aria-current")).toBe("true");
+    container.querySelectorAll<HTMLButtonElement>(".ofv-tabs button")[1].click();
+    expect(sheet.querySelector("[aria-current]")).toBeNull();
+    const another = sheet.querySelector<HTMLElement>("td[data-cell='A2']")!;
+    another.click();
+    expect(onCellClick).toHaveBeenLastCalledWith({ sheetName: "Delivery", address: "A2", sourceAddress: "A2", text: "Monday" });
+    viewer.destroy();
+    another.click();
+    expect(onCellClick).toHaveBeenCalledTimes(3);
+  });
+
+  it("provides one keyboard entry point for a flat ODS sheet and keeps selection opt-in", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const onCellClick = vi.fn();
+    for (const enabled of [false, true]) {
+      const viewer = createViewer({
+        container, file: new Blob([createMinimalFods()]), fileName: "budget.fods",
+        plugins: [officePlugin(enabled ? { sheet: { onCellClick } } : {})]
+      });
+      await waitFor(() => Boolean(container.querySelector("[data-cell='B2']")));
+      const sheet = container.querySelector<HTMLElement>(".ofv-sheet")!;
+      if (!enabled) {
+        sheet.querySelector<HTMLElement>("[data-cell='A1']")!.click();
+        expect(sheet.querySelector("[aria-current]")).toBeNull();
+        expect(sheet.hasAttribute("tabindex")).toBe(false);
+      } else {
+        sheet.focus();
+        expect(document.activeElement).toBe(sheet.querySelector("[data-cell='A1']"));
+        for (const key of ["ArrowRight", "ArrowDown", "Enter"]) {
+          document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+        }
+        expect(onCellClick).toHaveBeenCalledExactlyOnceWith({ sheetName: "Budget", address: "B2", sourceAddress: "B2", text: "42" });
+        expect(sheet.querySelectorAll("[data-cell][tabindex='0']")).toHaveLength(0);
+      }
+      viewer.destroy();
+    }
+  });
+
+  it("distinguishes the visible cell from the original merged anchor after windowing", async () => {
+    const xlsx = await import("xlsx");
+    const workbook = xlsx.utils.book_new();
+    const sheet = xlsx.utils.aoa_to_sheet(Array.from({ length: 205 }, (_, i) => [i === 0 ? "Merged" : "", i]));
+    sheet["!merges"] = [xlsx.utils.decode_range("A1:A7")];
+    xlsx.utils.book_append_sheet(workbook, sheet, "Long");
+    const container = document.createElement("div");
+    document.body.append(container);
+    const onCellClick = vi.fn();
+    const viewer = createViewer({
+      container, file: xlsx.write(workbook, { type: "array", bookType: "xlsx" }), fileName: "long.xlsx",
+      plugins: [officePlugin({ sheet: { onCellClick } })]
+    });
+    await waitFor(() => Boolean(container.querySelector(".ofv-sheet-window")));
+    container.querySelector<HTMLElement>("[data-cell='A1']")!.click();
+    Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "下 200 行")!.click();
+    const anchor = container.querySelector<HTMLElement>("[data-cell='A6']")!;
+    expect(anchor.hasAttribute("aria-current")).toBe(false);
+    anchor.click();
+    expect(onCellClick).toHaveBeenCalledTimes(2);
+    expect(onCellClick).toHaveBeenLastCalledWith({ sheetName: "Long", address: "A6", sourceAddress: "A1", text: "Merged" });
+    viewer.destroy();
+  });
+
+  it("selects a rectangle by mouse and keyboard and returns independent sheet snapshots", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const onCellClick = vi.fn();
+    const onCellRangeSelect = vi.fn();
+    const viewer = createViewer({
+      container, file: new Blob([createMinimalFods()]), fileName: "budget.fods",
+      plugins: [officePlugin({ sheet: { onCellClick, onCellRangeSelect } })]
+    });
+    await waitFor(() => Boolean(container.querySelector("[data-cell='C2']")));
+    const selected = () => viewer.getSelectedCells!().map((cell) => cell.address);
+    expect(viewer.selectCell!("$c$2")).toBe(true);
+    expect(viewer.selectCell!("Z444")).toBe(false);
+    expect(viewer.selectCell!("not a cell")).toBe(false);
+    expect(selected()).toEqual(["C2"]);
+    expect(onCellClick).not.toHaveBeenCalled();
+    const first = container.querySelector<HTMLElement>("[data-cell='B1']")!;
+    first.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    expect(selected()).toEqual(["B1", "C1", "B2", "C2"]);
+    expect(onCellRangeSelect).toHaveBeenLastCalledWith(viewer.getSelectedCells!());
+    expect(container.querySelectorAll("[data-ofv-selected]")).toHaveLength(4);
+    first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }));
+    expect(selected()).toEqual(["B2", "C2"]);
+    expect(onCellRangeSelect).toHaveBeenCalledTimes(2);
+    const snapshot = viewer.getSelectedCells!();
+    snapshot[0].text = "changed";
+    expect(viewer.getSelectedCells!()[0].text).toBe("42");
+    first.click();
+    expect(selected()).toEqual(["B1"]);
+    expect(onCellClick).toHaveBeenCalledOnce();
+    viewer.destroy();
+    expect(selected()).toEqual([]);
+    expect(viewer.selectCell!("A1")).toBe(false);
+  });
+
+  it("addresses covered merged cells once and resets selection on sheet replacement", async () => {
+    const xlsx = await import("xlsx");
+    const book = xlsx.utils.book_new();
+    const data = xlsx.utils.aoa_to_sheet([["Merged", "", "Other"], ["", "", "Total"], [1, 2, 3]]);
+    data["!merges"] = [xlsx.utils.decode_range("A1:B2")];
+    xlsx.utils.book_append_sheet(book, data, "First");
+    xlsx.utils.book_append_sheet(book, xlsx.utils.aoa_to_sheet([["Second"]]), "Next");
+    const container = document.createElement("div");
+    document.body.append(container);
+    const viewer = createViewer({
+      container, file: xlsx.write(book, { type: "array", bookType: "xlsx" }), fileName: "merged.xlsx",
+      plugins: [officePlugin({ sheet: {} })]
+    });
+    await waitFor(() => Boolean(container.querySelector("[data-cell='C3']")));
+    expect(viewer.selectCell!("B2")).toBe(true);
+    expect(viewer.getSelectedCells!().map((cell) => cell.address)).toEqual(["A1"]);
+    container.querySelector("[data-cell='C2']")!.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    expect(viewer.getSelectedCells!().map((cell) => cell.address)).toEqual(["A1", "C1", "C2"]);
+    container.querySelector<HTMLElement>("[data-cell='A1']")!.click();
+    expect(document.activeElement).toBe(container.querySelector("[data-cell='A1']"));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(document.activeElement).toBe(container.querySelector("[data-cell='C1']"));
+    Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Next")!.click();
+    expect(viewer.getSelectedCells!()).toEqual([]);
+    expect(viewer.selectCell!("C2")).toBe(false);
+    viewer.destroy();
+  });
+
   it("renders workbook sheets with formula metadata", async () => {
     const xlsx = await import("xlsx");
     const sheet = xlsx.utils.aoa_to_sheet([

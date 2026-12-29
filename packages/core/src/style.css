@@ -2621,6 +2621,12 @@
   line-height: 1.25;
 }
 
+.ofv-sheet .ofv-table-scroll [data-cell][data-ofv-selected],
+.ofv-sheet .ofv-table-scroll [data-cell]:focus-visible {
+  outline: 2px solid var(--ofv-sheet-selection-color, var(--ofv-accent));
+  outline-offset: -2px;
+}
+
 .ofv-cell-number {
   text-align: right;
 }
