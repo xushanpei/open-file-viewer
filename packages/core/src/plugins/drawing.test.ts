@@ -407,6 +407,139 @@ describe("drawingPlugin", () => {
     expect(container.querySelector("script")).toBeNull();
   });
 
+  it("joins perpendicular fixed ports and centers Draw.io labels along their routed edges", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const xml = `<mxGraphModel><root>
+      <mxCell id="a" vertex="1"><mxGeometry x="0" y="0" width="80" height="40"/></mxCell>
+      <mxCell id="b" vertex="1"><mxGeometry x="180" y="100" width="80" height="40"/></mxCell>
+      <mxCell edge="1" source="a" target="b" value="Next"
+          style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.5;entryX=0.5;entryY=0;">
+        <mxGeometry relative="1"/>
+      </mxCell>
+      <mxCell edge="1" source="b" target="a" value="Back"
+          style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=0;entryX=1;entryY=0.5;">
+        <mxGeometry relative="1" x="-0.5" y="4"><mxPoint as="offset" x="3" y="2"/></mxGeometry>
+      </mxCell>
+    </root></mxGraphModel>`;
+    const viewer = createViewer({ container, file: new Blob([xml]), fileName: "flow.drawio", plugins: [drawingPlugin()] });
+    await waitFor(() => Boolean(container.querySelector(".ofv-svg-stage")));
+
+    const svg = container.querySelector(".ofv-svg-stage")!;
+    expect(Array.from(svg.querySelectorAll("polyline"), (p) => p.getAttribute("points"))).toEqual([
+      "80,20 220,20 220,100", "220,100 220,20 80,20"
+    ]);
+    expect(Array.from(svg.querySelectorAll("text"), (el) => [
+      el.textContent, el.getAttribute("x"), el.getAttribute("y")
+    ])).toEqual([["Next", "190", "20"], ["Back", "219", "47"]]);
+    viewer.destroy();
+  });
+
+  it("approaches the top of a neighboring Draw.io node without crossing its interior", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const xml = `<mxGraphModel><root>
+      <mxCell id="a" vertex="1"><mxGeometry x="0" y="0" width="80" height="40"/></mxCell>
+      <mxCell id="b" vertex="1"><mxGeometry x="180" y="0" width="80" height="40"/></mxCell>
+      <mxCell edge="1" source="a" target="b" value="Next"
+          style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.5;entryX=0.5;entryY=0;">
+        <mxGeometry relative="1"/>
+      </mxCell>
+    </root></mxGraphModel>`;
+    const viewer = createViewer({ container, file: new Blob([xml]), fileName: "flow.drawio", plugins: [drawingPlugin()] });
+    await waitFor(() => Boolean(container.querySelector(".ofv-svg-stage")));
+
+    const svg = container.querySelector(".ofv-svg-stage")!;
+    expect(svg.querySelector("polyline")?.getAttribute("points")).toBe("80,20 130,20 130,-20 220,-20 220,0");
+    expect(svg.querySelector("text")?.getAttribute("x")).toBe("140");
+    expect(svg.querySelector("text")?.getAttribute("y")).toBe("-20");
+    viewer.destroy();
+  });
+
+  it("leaves explicit Draw.io bends and non-orthogonal edge styles alone", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const xml = `<mxGraphModel><root>
+      <mxCell id="a" vertex="1"><mxGeometry x="0" y="0" width="80" height="40"/></mxCell>
+      <mxCell id="b" vertex="1"><mxGeometry x="180" y="100" width="80" height="40"/></mxCell>
+      <mxCell edge="1" source="a" target="b" style="exitX=1;exitY=0.5;entryX=0.5;entryY=0;"/>
+      <mxCell edge="1" source="a" target="b"
+          style="edgeStyle=orthogonalEdgeStyle;noEdgeStyle=1;exitX=1;exitY=0.5;entryX=0.5;entryY=0;"/>
+      <mxCell edge="1" source="a" target="b"
+          style="edgeStyle=orthogonalEdgeStyle;curved=1;exitX=1;exitY=0.5;entryX=0.5;entryY=0;"/>
+      <mxCell edge="1" source="a" target="b"
+          style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.5;entryX=0.5;entryY=0;">
+        <mxGeometry relative="1"><Array as="points"><mxPoint x="130" y="70"/></Array></mxGeometry>
+      </mxCell>
+    </root></mxGraphModel>`;
+    const viewer = createViewer({ container, file: new Blob([xml]), fileName: "flow.drawio", plugins: [drawingPlugin()] });
+    await waitFor(() => Boolean(container.querySelector(".ofv-svg-stage")));
+
+    const svg = container.querySelector(".ofv-svg-stage")!;
+    expect(svg.querySelectorAll("line")).toHaveLength(3);
+    expect(svg.querySelector("polyline")?.getAttribute("points")).toBe("80,20 130,70 220,100");
+    expect(svg.querySelector("text")).toBeNull();
+    viewer.destroy();
+  });
+
+  it("keeps hidden Draw.io labels out of the picture and preserves plain text", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const edge = (style: string, value: string, y: number) => `<mxCell edge="1" style="${style}" value="${value}">
+      <mxGeometry relative="1" y="${y}">
+        <mxPoint as="sourcePoint" x="0" y="20"/><mxPoint as="targetPoint" x="100" y="20"/>
+      </mxGeometry>
+    </mxCell>`;
+    const xml = `<mxGraphModel><root>
+      ${edge("noLabel=1;", "Hidden", 800)}
+      ${edge("textOpacity=0;", "Invisible", 900)}
+      ${edge("fontSize=1e308;", "Invalid", 950)}
+      ${edge("html=0;textOpacity=45;labelBackgroundColor=none;", "1 &lt; 2 &gt; 0 &amp;lt;", 0)}
+    </root></mxGraphModel>`;
+    const viewer = createViewer({ container, file: new Blob([xml]), fileName: "flow.drawio", plugins: [drawingPlugin()] });
+    await waitFor(() => Boolean(container.querySelector(".ofv-svg-stage")));
+
+    const svg = container.querySelector(".ofv-svg-stage")!;
+    expect(svg.querySelectorAll("line")).toHaveLength(4);
+    expect(svg.querySelectorAll("text")).toHaveLength(1);
+    const label = svg.querySelector("text")!;
+    expect(label.textContent).toBe("1 < 2 > 0 &lt;");
+    expect(label.getAttribute("opacity")).toBe("0.45");
+    expect(label.hasAttribute("stroke")).toBe(false);
+    expect(svg.getAttribute("viewBox")).not.toMatch(/Infinity|NaN/);
+    expect(Number(svg.getAttribute("viewBox")!.split(" ")[1])).toBeGreaterThan(-100);
+    viewer.destroy();
+  });
+
+  it("includes displaced multiline Draw.io edge labels in the viewBox", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const xml = `<mxGraphModel><root>
+      <mxCell edge="1" value="One&lt;br&gt;Two" style="html=1;align=left;spacingLeft=10;fontSize=20;">
+        <mxGeometry relative="1" y="100">
+          <mxPoint as="sourcePoint" x="0" y="20"/><mxPoint as="targetPoint" x="100" y="20"/>
+          <mxPoint as="offset" x="400" y="-50"/>
+        </mxGeometry>
+      </mxCell>
+    </root></mxGraphModel>`;
+    const viewer = createViewer({ container, file: new Blob([xml]), fileName: "flow.drawio", plugins: [drawingPlugin()] });
+    await waitFor(() => Boolean(container.querySelector(".ofv-svg-stage")));
+
+    const svg = container.querySelector(".ofv-svg-stage")!;
+    const label = svg.querySelector("text")!;
+    expect(label.getAttribute("x")).toBe("440");
+    expect(label.getAttribute("y")).toBe("-130");
+    expect(Array.from(label.querySelectorAll("tspan"), (span) => [span.textContent, span.getAttribute("x")])).toEqual([
+      ["One", "440"], ["Two", "440"]
+    ]);
+    const [x, y, width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    expect(x).toBeLessThan(0);
+    expect(y).toBeLessThanOrEqual(-150);
+    expect(x + width).toBeGreaterThanOrEqual(500);
+    expect(y + height).toBeGreaterThan(20);
+    viewer.destroy();
+  });
+
   it("connects Draw.io cells declared after the edge and includes off-page bends in the viewBox", async () => {
     const container = document.createElement("div");
     document.body.append(container);

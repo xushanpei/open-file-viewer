@@ -1103,6 +1103,8 @@ function renderDrawio(panel: HTMLElement, text: string): void {
 
 type DrawioPoint = { x: number; y: number };
 
+type DrawioEdgeLabel = DrawioPoint & { lines: string[]; opacity: number };
+
 type DrawioShape = {
   id: string;
   value: string;
@@ -1116,6 +1118,7 @@ type DrawioShape = {
   source?: string;
   target?: string;
   points?: DrawioPoint[];
+  label?: DrawioEdgeLabel;
 };
 
 function extractDrawioDiagrams(text: string): string[] {
@@ -1146,10 +1149,13 @@ function parseDrawioShapes(xml: string): DrawioShape[] {
     }
     const wrapper = cell.parentElement;
     const object = wrapper?.matches("object, UserObject") ? wrapper : undefined;
+    const style = parseDrawioStyle(cell.getAttribute("style") || "");
+    const value = cell.getAttribute("value") || object?.getAttribute("label") || "";
     const shape: DrawioShape = {
       id: cell.getAttribute("id") || object?.getAttribute("id") || "",
-      value: decodeXmlText(cell.getAttribute("value") || object?.getAttribute("label") || ""),
-      style: parseDrawioStyle(cell.getAttribute("style") || ""),
+      // XML parsing has already decoded character references in plain text.
+      value: edge && style.html === "0" ? value : decodeXmlText(value),
+      style,
       vertex,
       edge,
       x: finiteNumber(geometry?.getAttribute("x"), 0),
@@ -1180,6 +1186,9 @@ function parseDrawioShapes(xml: string): DrawioShape[] {
       continue;
     }
     edge.points = points;
+    if (edge.value.trim() && !drawioEnabled(edge.style.noLabel)) {
+      edge.label = drawioEdgeLabel(edge, points, geometry);
+    }
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const point of points) {
       minX = Math.min(minX, point.x);
@@ -1193,6 +1202,10 @@ function parseDrawioShapes(xml: string): DrawioShape[] {
     edge.height = maxY - minY;
   }
   return shapes.filter((shape) => !shape.edge || shape.points);
+}
+
+function drawioEnabled(value?: string): boolean {
+  return value === "1" || value === "true";
 }
 
 function drawioEdgePoints(edge: DrawioShape, geometry: Element | undefined, vertices: Map<string, DrawioShape>): DrawioPoint[] {
@@ -1218,8 +1231,15 @@ function drawioEdgePoints(edge: DrawioShape, geometry: Element | undefined, vert
   }
   const source = vertices.get(edge.source || "");
   const target = vertices.get(edge.target || "");
+  const autoBend = !start && !end && !bends.length &&
+    edge.style.edgeStyle === "orthogonalEdgeStyle" &&
+    !drawioEnabled(edge.style.noEdgeStyle) && !drawioEnabled(edge.style.curved);
   start ??= source && drawioAnchor(source, edge.style, "exit");
   end ??= target && drawioAnchor(target, edge.style, "entry");
+  if (autoBend && source && target && start && end) {
+    const route = drawioPerpendicularBends(source, start, target, end);
+    bends.push(...(route.length ? route : drawioPerpendicularBends(target, end, source, start).reverse()));
+  }
   const from = start || (source && drawioCenter(source));
   const to = end || (target && drawioCenter(target));
   if (!from || !to) {
@@ -1230,6 +1250,69 @@ function drawioEdgePoints(edge: DrawioShape, geometry: Element | undefined, vert
     ...bends,
     end || drawioTerminal(target!, bends[bends.length - 1] || from)
   ];
+}
+
+// Horizontal exit and vertical entry. Reverse the result for the opposite orientation.
+// Keep explicit paths and ambiguous port choices as supplied by the drawing.
+function drawioPerpendicularBends(source: DrawioShape, start: DrawioPoint, target: DrawioShape, end: DrawioPoint): DrawioPoint[] {
+  if (start.y <= source.y || start.y >= source.y + source.height ||
+      end.x <= target.x || end.x >= target.x + target.width) {
+    return [];
+  }
+  const exit = start.x === source.x ? -1 : start.x === source.x + source.width ? 1 : 0;
+  const entry = end.y === target.y ? -1 : end.y === target.y + target.height ? 1 : 0;
+  const side = exit > 0 ? target.x : target.x + target.width;
+  const gap = exit * (side - start.x);
+  if (!entry || gap <= 0) return [];
+  if (entry * (start.y - end.y) > 0) {
+    return [{ x: end.x, y: start.y }];
+  }
+  // One corner here would cut through the target. Turn inside the gap instead.
+  const turnX = (start.x + side) / 2;
+  const approachY = end.y + entry * Math.min(20, gap / 2);
+  return [{ x: turnX, y: start.y }, { x: turnX, y: approachY }, { x: end.x, y: approachY }];
+}
+
+function drawioEdgeLabel(edge: DrawioShape, points: DrawioPoint[], geometry?: Element): DrawioEdgeLabel | undefined {
+  const { style, value } = edge;
+  const opacity = Math.min(1, finiteNumber(style.textOpacity, 100) / 100);
+  const size = finiteNumber(style.fontSize, 14);
+  if (opacity <= 0 || size <= 0 || size * value.length > Number.MAX_SAFE_INTEGER) return undefined;
+  const text = style.html === "0" ? value : normalizeDrawioLabel(value);
+  const lines = text.split(/\r?\n/).filter((line) => line.trim());
+  if (!lines.length) return undefined;
+  const point = drawioEdgeLabelPoint(points, geometry);
+  const anchor = drawioTextX(point.x, style);
+  if (Math.abs(anchor) > Number.MAX_SAFE_INTEGER || Math.abs(point.y) > Number.MAX_SAFE_INTEGER) return undefined;
+  return { ...point, lines, opacity };
+}
+
+function drawioEdgeLabelPoint(points: DrawioPoint[], geometry?: Element): DrawioPoint {
+  // Relative x runs from -1 to 1 along the path. The y displacement is normal to the segment.
+  const relative = geometry?.getAttribute("relative") === "1";
+  const position = relative ? finiteNumber(geometry?.getAttribute("x"), 0) : 0;
+  const distance = relative ? finiteNumber(geometry?.getAttribute("y"), 0) : 0;
+  const offset = geometry?.querySelector(':scope > mxPoint[as="offset"]');
+  const shift = (axis: string) => {
+    const value = finiteNumber(offset?.getAttribute(axis), 0);
+    return Math.abs(value) <= Number.MAX_SAFE_INTEGER ? value : 0;
+  };
+  const lengths = points.slice(1).map((p, i) => Math.hypot(p.x - points[i].x, p.y - points[i].y));
+  let remaining = lengths.reduce((sum, length) => sum + length, 0) * Math.max(0, Math.min(1, (position + 1) / 2));
+  for (const [i, length] of lengths.entries()) {
+    if (remaining > length && i < lengths.length - 1) {
+      remaining -= length;
+      continue;
+    }
+    const from = points[i];
+    const dx = (points[i + 1].x - from.x) / length;
+    const dy = (points[i + 1].y - from.y) / length;
+    return {
+      x: from.x + dx * remaining + dy * distance + shift("x"),
+      y: from.y + dy * remaining - dx * distance + shift("y")
+    };
+  }
+  return points[0];
 }
 
 function drawioCenter(shape: DrawioShape): DrawioPoint {
@@ -1275,17 +1358,26 @@ function parseDrawioStyle(style: string): Record<string, string> {
 }
 
 function createDrawioViewBox(shapes: DrawioShape[]): string {
-  const bounds = shapes.map((shape) => ({
-    x: Math.min(shape.x, shape.x + shape.width),
-    y: Math.min(shape.y, shape.y + shape.height),
-    width: Math.abs(shape.width),
-    height: Math.abs(shape.height)
-  }));
-  const minX = Math.min(...bounds.map((bound) => bound.x)) - 40;
-  const minY = Math.min(...bounds.map((bound) => bound.y)) - 40;
-  const maxX = Math.max(...bounds.map((bound) => bound.x + bound.width)) + 40;
-  const maxY = Math.max(...bounds.map((bound) => bound.y + bound.height)) + 40;
-  return `${minX} ${minY} ${Math.max(320, maxX - minX)} ${Math.max(240, maxY - minY)}`;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const { x, y, width, height, style, label } of shapes) {
+    minX = Math.min(minX, x, x + width);
+    minY = Math.min(minY, y, y + height);
+    maxX = Math.max(maxX, x, x + width);
+    maxY = Math.max(maxY, y, y + height);
+    if (label) {
+      // Include displaced labels before mounting the SVG. Estimate a full em per character.
+      const em = finiteNumber(style.fontSize, 14);
+      const w = label.lines.reduce((n, line) => Math.max(n, line.length), 0) * em;
+      const h = label.lines.length * 1.2 * em;
+      const anchor = drawioTextX(label.x, style);
+      const left = anchor - (style.align === "left" ? 0 : style.align === "right" ? w : w / 2);
+      minX = Math.min(minX, left);
+      minY = Math.min(minY, label.y - h / 2);
+      maxX = Math.max(maxX, left + w);
+      maxY = Math.max(maxY, label.y + h / 2);
+    }
+  }
+  return `${minX - 40} ${minY - 40} ${Math.max(320, maxX - minX + 80)} ${Math.max(240, maxY - minY + 80)}`;
 }
 
 function renderDrawioShape(svg: SVGSVGElement, shape: DrawioShape): void {
@@ -1331,6 +1423,13 @@ function renderDrawioShape(svg: SVGSVGElement, shape: DrawioShape): void {
       const tail = points[Math.max(0, points.length - 2)];
       const head = points[points.length - 1];
       appendArrowHead(svg, tail.x, tail.y, head.x, head.y, stroke);
+    }
+    if (shape.label) {
+      const { x, y, lines, opacity: textOpacity } = shape.label;
+      const outline = shape.style.labelBackgroundColor === "none" ? undefined : drawioColor(shape.style.labelBackgroundColor, "#fff");
+      appendDrawioText(svg, lines, x, y, drawioColor(shape.style.fontColor, "#111827"), shape.style, "", {
+        outline, opacity: textOpacity
+      });
     }
     return;
   }
@@ -1657,19 +1756,23 @@ function createDrawioCloudPath(x: number, y: number, width: number, height: numb
   ].join(" ");
 }
 
+function drawioTextX(x: number, style: Record<string, string>): number {
+  if (style.align === "left") return x - finiteNumber(style.spacingLeft, 0);
+  if (style.align === "right") return x + finiteNumber(style.spacingRight, 0);
+  return x;
+}
+
 function appendDrawioText(
   svg: SVGSVGElement,
-  text: string,
+  text: string | string[],
   x: number,
   y: number,
   fill: string,
   style: Record<string, string> = {},
-  transform = ""
+  transform = "",
+  labelStyle?: { outline?: string; opacity: number }
 ): void {
-  if (!text.trim()) {
-    return;
-  }
-  const lines = normalizeDrawioLabel(text).split(/\r?\n/).filter(Boolean);
+  const lines = typeof text === "string" ? normalizeDrawioLabel(text).split(/\r?\n/).filter(Boolean) : text;
   if (lines.length === 0) {
     return;
   }
@@ -1677,9 +1780,11 @@ function appendDrawioText(
   const align = style.align || "center";
   const fontStyle = Number.parseInt(style.fontStyle || "0", 10);
   applySvgAttrs(textNode, {
-    x: align === "left" ? x - finiteNumber(style.spacingLeft, 0) : align === "right" ? x + finiteNumber(style.spacingRight, 0) : x,
+    x: drawioTextX(x, style),
     y,
     fill,
+    opacity: labelStyle?.opacity,
+    ...(labelStyle?.outline ? { stroke: labelStyle.outline, "stroke-width": 3, "stroke-linejoin": "round", "paint-order": "stroke fill" } : {}),
     "font-size": finiteNumber(style.fontSize, 14),
     "font-family": "Inter, ui-sans-serif, system-ui, sans-serif",
     "font-weight": fontStyle & 1 ? "700" : undefined,
@@ -1692,7 +1797,7 @@ function appendDrawioText(
   const firstDy = lines.length > 1 ? `${-0.55 * (lines.length - 1)}em` : "0";
   for (const [index, line] of lines.entries()) {
     const span = document.createElementNS(SVG_NS, "tspan");
-    span.setAttribute("x", String(x));
+    span.setAttribute("x", String(labelStyle ? drawioTextX(x, style) : x));
     span.setAttribute("dy", index === 0 ? firstDy : "1.2em");
     span.textContent = line;
     textNode.append(span);
