@@ -1576,6 +1576,7 @@ async function normalizeDocxLayout(container: HTMLElement, arrayBuffer: ArrayBuf
   repairDocxAutoLineHeights(container, hints.autoLineHeightParagraphs);
   repairDocxMergedCellEmptyParagraphs(container, hints.mergedCellEmptyParagraphs);
   repairDocxMergedCellTableBottomBorders(container);
+  markDocxTableHeaders(container, hints.tableHeaders);
   markDocxSectionBreakParagraphs(container, hints.sectionBreakParagraphIndexes);
   repairDocxCharacterScaling(container, hints.characterScaleParagraphs);
   const pages = container.querySelectorAll<HTMLElement>("section.ofv-docx");
@@ -1891,6 +1892,7 @@ type DocxLayoutHints = {
     lineMultiple: number;
     fontSizePt?: number;
   }>;
+  tableHeaders: Array<{ rowCount: number; headerCount: number }>;
   diagonalCellBorders: Array<{
     tableIndex: number;
     rowIndex: number;
@@ -1939,6 +1941,7 @@ async function readDocxLayoutHints(arrayBuffer: ArrayBuffer): Promise<DocxLayout
       characterScaleParagraphs: documentXml ? extractDocxCharacterScaleHints(documentXml) : [],
       characterSpacingParagraphs: documentXml ? extractDocxCharacterSpacingHints(documentXml) : [],
       autoLineHeightParagraphs: documentXml ? extractDocxAutoLineHeightHints(documentXml) : [],
+      tableHeaders: documentXml ? extractDocxTableHeaders(documentXml) : [],
       diagonalCellBorders: documentXml ? extractDocxDiagonalCellBorders(documentXml) : [],
       mergedCellEmptyParagraphs: documentXml ? extractDocxMergedCellEmptyParagraphs(documentXml) : [],
       sectionBreakParagraphIndexes: documentXml ? extractDocxSectionBreakParagraphIndexes(documentXml) : [],
@@ -1957,6 +1960,7 @@ async function readDocxLayoutHints(arrayBuffer: ArrayBuffer): Promise<DocxLayout
       characterScaleParagraphs: [],
       characterSpacingParagraphs: [],
       autoLineHeightParagraphs: [],
+      tableHeaders: [],
       diagonalCellBorders: [],
       mergedCellEmptyParagraphs: [],
       sectionBreakParagraphIndexes: [],
@@ -2428,6 +2432,43 @@ function getDocxRenderedTextFontSizeInPixels(paragraph: HTMLParagraphElement): n
     largest = Math.max(largest, inlineSize || computedSize);
   }
   return largest;
+}
+
+function extractDocxTableHeaders(xml: string): DocxLayoutHints["tableHeaders"] {
+  const doc = xml.includes("tblHeader") ? parseOfficeXml(xml) : undefined;
+  if (!doc) {
+    return [];
+  }
+  return Array.from(doc.getElementsByTagNameNS(doc.documentElement.namespaceURI, "tbl"), (table) => {
+    const rows = Array.from(table.children).filter((child) => child.localName === "tr");
+    let headerCount = 0;
+    // Only a contiguous prefix of rows can repeat. An omitted w:val means on.
+    for (const row of rows) {
+      const properties = firstDirectOfficeChild(row, "trPr");
+      const header = properties && firstDirectOfficeChild(properties, "tblHeader");
+      if (!header || !/^(1|true|on)$/i.test(getXmlAttribute(header, "val") ?? "true")) {
+        break;
+      }
+      headerCount += 1;
+    }
+    return { rowCount: rows.length, headerCount };
+  });
+}
+
+function markDocxTableHeaders(container: HTMLElement, headers: DocxLayoutHints["tableHeaders"]): void {
+  if (!headers.length) {
+    return;
+  }
+  const tables = container.querySelectorAll<HTMLTableElement>("section.ofv-docx article table");
+  if (tables.length !== headers.length) {
+    return;
+  }
+  tables.forEach((table, index) => {
+    const { rowCount, headerCount } = headers[index]!;
+    if (headerCount && table.rows.length === rowCount && !docxTableBoundaryCrossesRowSpan(Array.from(table.rows), headerCount)) {
+      table.dataset.ofvDocxHeaderRows = String(headerCount);
+    }
+  });
 }
 
 type DocxSourceTableCell = {
@@ -3333,7 +3374,7 @@ function paginateDocxPage(sourcePage: HTMLElement): void {
     (block): block is HTMLElement => block instanceof HTMLElement && block.classList.contains("ofv-docx-page-bottom-frame")
   );
   const blocks = allBlocks.filter((block) => !bottomFrames.includes(block as HTMLElement));
-  if (blocks.length < 2) {
+  if (blocks.length < 2 && !(blocks[0] instanceof HTMLTableElement && blocks[0].dataset.ofvDocxHeaderRows)) {
     attachDocxPageBottomFrames(sourcePage, bottomFrames);
     return;
   }
@@ -3539,6 +3580,26 @@ function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominal
   if (lastFittingIndex > splitIndex && lastFittingIndex < rows.length) {
     splitIndex = lastFittingIndex;
   }
+  let headerCount = Number(table.dataset.ofvDocxHeaderRows || 0);
+  let moveRepeatedHeader = false;
+  if (headerCount && splitIndex <= headerCount) {
+    // Keep the header with the first data row when the table starts partway down a page.
+    if (table.previousElementSibling) {
+      return undefined;
+    }
+    if (table.dataset.ofvDocxTableContinuation === "true") {
+      // Leave a tall body row alone on this page and resume repeating on the next one.
+      moveRepeatedHeader = true;
+      splitIndex = headerCount + 1;
+      if (splitIndex === rows.length) {
+        rows.slice(0, headerCount).forEach((row) => row.remove());
+      }
+    } else {
+      // Even a fresh page cannot fit the original headers and a body row.
+      headerCount = 0;
+      splitIndex = Math.max(1, splitIndex);
+    }
+  }
   if (splitIndex <= 0 || splitIndex >= rows.length) {
     return undefined;
   }
@@ -3549,6 +3610,9 @@ function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominal
   );
   const continuation = table.cloneNode(false) as HTMLTableElement;
   continuation.dataset.ofvDocxTableContinuation = "true";
+  if (!headerCount) {
+    delete continuation.dataset.ofvDocxHeaderRows;
+  }
   continuation.removeAttribute("id");
   const sectionClones = new Map<HTMLElement, HTMLElement>();
   for (const child of Array.from(table.children)) {
@@ -3559,8 +3623,16 @@ function splitDocxTableToFit(table: HTMLTableElement, page: HTMLElement, nominal
   }
   continuation.querySelectorAll<HTMLElement>("[id]").forEach((element) => element.removeAttribute("id"));
 
-  for (const row of rows.slice(splitIndex)) {
-    const parent = row.parentElement;
+  for (const [index, sourceRow] of rows.entries()) {
+    if (index >= headerCount && index < splitIndex) {
+      continue;
+    }
+    const parent = sourceRow.parentElement;
+    const row = index < headerCount && !moveRepeatedHeader ? (sourceRow.cloneNode(true) as HTMLTableRowElement) : sourceRow;
+    if (row !== sourceRow) {
+      row.removeAttribute("id");
+      row.querySelectorAll("[id]").forEach((element) => element.removeAttribute("id"));
+    }
     if (parent && parent !== table && /^(THEAD|TBODY|TFOOT)$/.test(parent.tagName)) {
       let section = sectionClones.get(parent);
       if (!section) {
