@@ -1569,6 +1569,7 @@ async function normalizeDocxLayout(container: HTMLElement, arrayBuffer: ArrayBuf
   repairDocxSvgImageAlternatives(container, svgImageAlternatives);
   repairUnexpectedDocxTableTextDirections(container, hints.hasVerticalTextDirection);
   repairDocxDiagonalCellBorders(container, hints.diagonalCellBorders);
+  repairDocxVmlDrawings(container, hints.vmlSource);
   repairDocxFloatingShapeTextboxes(container, hints.floatingShapes);
   repairDocxChartPlaceholders(container, charts);
   repairDocxComplexScriptFontSizes(container, hints.complexScriptFontSizeParagraphs);
@@ -1831,6 +1832,7 @@ function findAdjacentDocxParagraphText(
 }
 
 type DocxLayoutHints = {
+  vmlSource?: string;
   eastAsiaFonts?: {
     fallback?: string;
     major?: string;
@@ -1922,13 +1924,14 @@ async function readDocxLayoutHints(arrayBuffer: ArrayBuffer): Promise<DocxLayout
       (entry) => !entry.dir && /^word\/header\d+\.xml$/i.test(entry.name)
     );
     const [documentXml, stylesXml, themeXml, footerXmls, headerXmls] = await Promise.all([
-      zip.file("word/document.xml")?.async("text"),
+      (zip.file("word/document.xml") ?? zip.file("word\\document.xml"))?.async("text"),
       zip.file("word/styles.xml")?.async("text"),
       themeEntry?.async("text"),
       Promise.all(footerEntries.map((entry) => entry.async("text"))),
       Promise.all(headerEntries.map((entry) => entry.async("text")))
     ]);
     return {
+      vmlSource: documentXml,
       eastAsiaFonts: extractDocxEastAsiaFonts(stylesXml || "", themeXml || ""),
       floatingPictures: documentXml ? extractFloatingPictureHints(documentXml) : [],
       headerFloatingPictures: headerXmls.flatMap(extractFloatingPictureHints),
@@ -2907,6 +2910,268 @@ function extractFloatingShapeHints(xml: string): DocxLayoutHints["floatingShapes
 
 function emuToPt(value: number): number {
   return value / 12700;
+}
+
+function repairDocxVmlDrawings(container: HTMLElement, xml?: string): void {
+  if (!xml?.includes("pict") || !xml.includes("urn:schemas-microsoft-com:vml")) {
+    return;
+  }
+  const word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const body = parseOfficeXml(xml)?.getElementsByTagNameNS(word, "body")[0];
+  if (!body) {
+    return;
+  }
+  // docx-preview drops VML ids. Only pair direct body paragraphs and runs that still line up.
+  const paragraphs = Array.from(body.children).filter((node) => node.namespaceURI === word && node.localName === "p");
+  const rendered = container.querySelectorAll("section.ofv-docx > article > p");
+  if (paragraphs.length !== rendered.length) {
+    return;
+  }
+  paragraphs.forEach((paragraph, index) => {
+    if (!paragraph.getElementsByTagNameNS(word, "pict").length) {
+      return;
+    }
+    const runs = Array.from(paragraph.children).filter((node) => node.namespaceURI === word && node.localName === "r");
+    const spans = rendered[index].querySelectorAll(":scope > span");
+    if (runs.length !== spans.length) {
+      return;
+    }
+    runs.forEach((run, i) => {
+      const picture = docxVmlPicture(run, word);
+      if (!picture || !hasOnlyVmlAttributes(picture, [])) {
+        return;
+      }
+      if (picture.children.length !== 1) {
+        if (runs.length === 1) {
+          repairDocxVmlDivider(picture, spans[i], word);
+        }
+        return;
+      }
+      const source = picture.firstElementChild!;
+      const svg = spans[i].querySelector<SVGSVGElement>(":scope > div:only-child > svg:only-child");
+      if (source.namespaceURI !== "urn:schemas-microsoft-com:vml" || svg?.children.length !== 1) {
+        return;
+      }
+      const target = svg.firstElementChild!;
+      if (source.localName === "line" && target.localName === "line") {
+        repairDocxVmlLine(source, svg, target);
+      } else if (source.localName === "shape" && target.localName === "g" && !target.hasChildNodes()) {
+        repairDocxVmlPolygon(source, svg, target);
+      }
+    });
+  });
+}
+
+function docxVmlPicture(run: Element, word: string): Element | undefined {
+  const content = Array.from(run.children).filter((node) => node.namespaceURI !== word || node.localName !== "rPr");
+  if (content.length !== 1) {
+    return;
+  }
+  const node = content[0];
+  if (node.namespaceURI === word && node.localName === "pict") {
+    return node;
+  }
+
+  // docx-preview can select the VML fallback for a Word 2010 drawing. Only accept one
+  // unambiguous picture and leave the rendered drawing alone if the choice was retained.
+  const mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+  if (node.namespaceURI !== mc || node.localName !== "AlternateContent" || node.children.length !== 2 ||
+      !hasOnlyVmlAttributes(node, []) || node.getElementsByTagNameNS(word, "pict").length !== 1) {
+    return;
+  }
+  const [choice, fallback] = Array.from(node.children);
+  const drawing = choice.firstElementChild;
+  const picture = fallback.firstElementChild;
+  const requires = choice.getAttribute("Requires");
+  if (choice.namespaceURI !== mc || choice.localName !== "Choice" || choice.children.length !== 1 ||
+      !hasOnlyVmlAttributes(choice, ["Requires"]) || !requires ||
+      choice.lookupNamespaceURI(requires) !== "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ||
+      drawing?.namespaceURI !== word || drawing.localName !== "drawing" ||
+      fallback.namespaceURI !== mc || fallback.localName !== "Fallback" || fallback.children.length !== 1 ||
+      !hasOnlyVmlAttributes(fallback, []) || picture?.namespaceURI !== word || picture.localName !== "pict") {
+    return;
+  }
+  return picture;
+}
+
+function hasOnlyVmlAttributes(node: Element, names: string[]): boolean {
+  return Array.from(node.attributes).every((attr) =>
+    (!attr.namespaceURI && names.includes(attr.name)) ||
+    (attr.namespaceURI === "urn:schemas-microsoft-com:office:office" && attr.localName === "spid" && names.includes("o:spid")) ||
+    (attr.namespaceURI === "http://www.w3.org/2000/xmlns/" && ["v", "w", "mc", "wps"].includes(attr.localName))
+  );
+}
+
+// A Word divider can store a centered glyph and two absolute rules in a single
+// w:pict. The renderer drops the strokes, and sanitization strips HTML inside
+// foreignObject. Build one bounded SVG from the matched geometry and plain text.
+function repairDocxVmlDivider(picture: Element, run: Element, word: string): void {
+  const vml = "urn:schemas-microsoft-com:vml";
+  const office = "urn:schemas-microsoft-com:office:office";
+  const shapes = Array.from(picture.children);
+  const host = run.querySelector(":scope > div:only-child");
+  if (!host || host.children.length !== 3 || shapes.length !== 4 ||
+      shapes.some((node) => node.namespaceURI !== vml) ||
+      shapes.map((node) => node.localName).join(" ") !== "shapetype shape line line") {
+    return;
+  }
+  // Do not reveal hidden content or replace linked text with an inert glyph.
+  const relationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  if (Array.from(picture.getElementsByTagName("*")).some((node) =>
+    ["hyperlink", "vanish", "webHidden", "imagedata"].includes(node.localName) ||
+    Array.from(node.attributes).some((attr) =>
+      attr.namespaceURI === relationships || attr.localName === "href" || attr.localName === "src"
+    )
+  )) {
+    return;
+  }
+  const [template, box, ...rules] = shapes;
+  if (template.getAttributeNS(office, "spt") !== "202" || !template.id ||
+      box.getAttribute("type") !== `#${template.id}` || box.getAttribute("filled") !== "f" ||
+      box.getAttribute("stroked") !== "f" || box.children.length !== 1 ||
+      box.firstElementChild?.namespaceURI !== vml || box.firstElementChild.localName !== "textbox" ||
+      !hasOnlyVmlAttributes(box.firstElementChild, ["inset"]) ||
+      !hasOnlyVmlAttributes(box, ["id", "o:spid", "type", "style", "filled", "stroked"])) {
+    return;
+  }
+  const glyph = box.getElementsByTagNameNS(word, "t")[0];
+  const foreign = host.children[0].querySelector(":scope > g > foreignObject");
+  const symbol = glyph?.textContent || "";
+  if (!/^[★☆]$/.test(symbol) || foreign?.textContent !== symbol || box.getElementsByTagNameNS(word, "t").length !== 1 ||
+      box.getElementsByTagNameNS(word, "jc")[0]?.getAttributeNS(word, "val") !== "center") {
+    return;
+  }
+  const textRun = glyph.parentElement!;
+  const size = Number(textRun.getElementsByTagNameNS(word, "sz")[0]?.getAttributeNS(word, "val")) / 2;
+  const fill = textRun.getElementsByTagNameNS(word, "color")[0]?.getAttributeNS(word, "val");
+  const position = (node: Element) => (node.getAttribute("style") || "")
+    .split(";").map((declaration) => declaration.trim().replace(/:\s*/, ":")).join(";");
+  const bounds =
+    /^position:absolute;left:0;text-align:left;margin-left:([\d.]+)pt;margin-top:0;width:([\d.]+)pt;height:([\d.]+)pt(?:;z-index:\d+)?;?$/
+      .exec(position(box));
+  if (!bounds || !fill || !/^[\da-f]{6}$/i.test(fill)) {
+    return;
+  }
+  const [left, width, height] = bounds.slice(1).map(Number);
+  if (!(left > 0 && width > 0 && size > 0 && size <= height && height <= 256)) {
+    return;
+  }
+
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  let right = 0;
+  for (const [index, rule] of rules.entries()) {
+    const original = host.children[index + 1].querySelector(":scope > line:only-child");
+    const from = rule.getAttribute("from");
+    const to = rule.getAttribute("to");
+    const color = rule.getAttribute("strokecolor") || "";
+    const weight = rule.getAttribute("strokeweight") || "";
+    if (!original || !from || !to || rule.children.length ||
+        !hasOnlyVmlAttributes(rule, ["id", "o:spid", "style", "from", "to", "strokecolor", "strokeweight"]) ||
+        !/^position:absolute;left:0;text-align:left(?:;z-index:\d+)?;?$/.test(position(rule)) ||
+        !/^(red|#[\da-f]{6})$/i.test(color) || !/^\d{1,2}(?:\.\d+)?pt$/.test(weight) ||
+        from !== `${original.getAttribute("x1")},${original.getAttribute("y1")}` ||
+        to !== `${original.getAttribute("x2")},${original.getAttribute("y2")}`) {
+      return;
+    }
+    const points = [from, to].map((pair) => /^(0|\d{1,4}(?:\.\d+)?pt),(\d{1,4}(?:\.\d+)?)pt$/.exec(pair));
+    const x1 = Number.parseFloat(points[0]?.[1] || "");
+    const x2 = Number.parseFloat(points[1]?.[1] || "");
+    const stroke = Number.parseFloat(weight);
+    if (!(x1 < x2 && stroke > 0 && stroke <= height) || points.some((point) => Number(point?.[2]) !== height / 2) ||
+        (index === 0 ? x2 > left : x1 < left + width)) {
+      return;
+    }
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", String(x1));
+    line.setAttribute("x2", String(x2));
+    line.setAttribute("y1", String(height / 2));
+    line.setAttribute("y2", String(height / 2));
+    line.setAttribute("stroke", color);
+    line.setAttribute("stroke-width", String(stroke));
+    svg.append(line);
+    right = x2;
+  }
+  const text = document.createElementNS(ns, "text");
+  text.textContent = symbol;
+  text.setAttribute("x", String(left + width / 2));
+  text.setAttribute("y", String(height / 2));
+  text.setAttribute("text-anchor", "middle");
+  text.style.setProperty("dominant-baseline", "central");
+  text.setAttribute("font-size", String(size));
+  text.setAttribute("fill", `#${fill}`);
+  svg.append(text);
+  svg.setAttribute("viewBox", `0 0 ${right} ${height}`);
+  // Let the paragraph align a divider narrower than its line box.
+  svg.style.display = "inline-block";
+  svg.style.width = `${right}pt`;
+  host.replaceChildren(svg);
+}
+
+function repairDocxVmlLine(source: Element, svg: SVGSVGElement, line: Element): void {
+  const to = /^(\d{1,4}(?:\.\d{1,4})?(?:pt|px)),0$/.exec(source.getAttribute("to") || "");
+  if (!to || !Number.parseFloat(to[1]) || source.getAttribute("from") !== "0,0" ||
+      line.getAttribute("x1") !== "0" || line.getAttribute("y1") !== "0" ||
+      line.getAttribute("x2") !== to[1] || line.getAttribute("y2") !== "0") {
+    return;
+  }
+  const stroke = source.firstElementChild;
+  if (stroke) {
+    if (source.children.length !== 1 || stroke.namespaceURI !== source.namespaceURI || stroke.localName !== "stroke" ||
+        stroke.children.length || !hasOnlyVmlAttributes(stroke, ["color", "weight"]) ||
+        !hasOnlyVmlAttributes(source, ["id", "from", "to"])) {
+      return;
+    }
+  } else if (!hasOnlyVmlAttributes(source, ["id", "from", "to", "strokecolor", "strokeweight"])) {
+    return;
+  }
+  const color = stroke ? stroke.getAttribute("color") : source.getAttribute("strokecolor");
+  const weight = stroke ? stroke.getAttribute("weight") : source.getAttribute("strokeweight");
+  const size = /^(\d{1,2}(?:\.\d{1,4})?)(pt|px)$/.exec(weight || "");
+  if (!color || !/^#[\da-f]{6}$/i.test(color) || !size || !Number(size[1])) {
+    return;
+  }
+  // getBBox() excludes the stroke. Give the horizontal line a nonzero viewport even after the renderer's next frame.
+  svg.style.width = to[1];
+  svg.style.height = size[0];
+  line.setAttribute("stroke", color);
+  line.setAttribute("stroke-width", size[0]);
+  const center = `${Number(size[1]) / 2}${size[2]}`;
+  line.setAttribute("y1", center);
+  line.setAttribute("y2", center);
+}
+
+function repairDocxVmlPolygon(source: Element, svg: SVGSVGElement, group: Element): void {
+  if (source.children.length ||
+      !hasOnlyVmlAttributes(source, ["id", "style", "coordsize", "fillcolor", "path", "stroked"]) ||
+      !/^(f|false|0)$/i.test(source.getAttribute("stroked") ?? "f")) {
+    return;
+  }
+  const fill = source.getAttribute("fillcolor");
+  const size = /^([1-9]\d{0,5}),([1-9]\d{0,5})$/.exec(source.getAttribute("coordsize") || "");
+  const box =
+    /^width:\s*(\d{1,4}(?:\.\d{1,4})?(?:pt|px));\s*height:\s*(\d{1,4}(?:\.\d{1,4})?(?:pt|px));?$/i
+      .exec(source.getAttribute("style") || "");
+  if (!fill || !/^#[\da-f]{6}$/i.test(fill) || group.getAttribute("fill") !== fill || !size || !box ||
+      !Number.parseFloat(box[1]) || !Number.parseFloat(box[2]) ||
+      svg.style.width !== box[1] || svg.style.height !== box[2]) {
+    return;
+  }
+  // One absolute move and a bounded list of straight segments. Never pass a VML path through to SVG.
+  const path = source.getAttribute("path") || "";
+  const match = path.length <= 1024 && /^m(\d+,\d+)l(\d+(?:,\d+)+)xe$/.exec(path);
+  if (!match) {
+    return;
+  }
+  const points = `${match[1]},${match[2]}`.split(",").map(Number);
+  if (points.length < 6 || points.length % 2 || points.some((value, i) => value > Number(size[1 + i % 2]))) {
+    return;
+  }
+  const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+  polygon.setAttribute("points", points.join(" "));
+  svg.setAttribute("viewBox", `0 0 ${size[1]} ${size[2]}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  group.append(polygon);
 }
 
 function repairDocxShapeFills(page: HTMLElement): void {
